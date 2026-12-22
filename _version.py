@@ -1,1 +1,1 @@
-vault_version = "VAULT 1.2.0"
+vault_version = "VAULT v1.3.0"

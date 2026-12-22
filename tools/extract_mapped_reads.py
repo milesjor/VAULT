@@ -4,6 +4,7 @@
 
 import argparse
 import os
+import shlex
 import subprocess
 import re
 import sys
@@ -33,35 +34,46 @@ def validate_file(x):
 
 
 def pre_alignment(args, save_path, file_name):
+    fastq_inputs = shlex.quote(args.fastq)
+    if args.pe_fastq is not None:
+        fastq_inputs += " " + shlex.quote(args.pe_fastq)
+    sam = shlex.quote(save_path + file_name + '.sam')
+    bam = shlex.quote(save_path + file_name + '.bam')
+    log = shlex.quote(save_path + file_name + '_alignment_summary.log')
     cmd = """minimap2 -t {thread} -ax {ax} {refer} {fastq} > {sam} 2>>{log}
              samtools sort -@ {thread} {sam} -o {bam} 2>>{log}
              samtools index -@ {thread} {bam}
-             echo -e "\n\n\n{name}_samtools_flagstat\t{sam}" >> {log}
+             echo {name}_samtools_flagstat {sam} >> {log}
              samtools flagstat {sam} >> {log}
-             grep -v ^@ {sam} | cut -f 3 | sort | uniq -c | sort -n >> {log}""".format(thread=args.thread,
-                                                                                       ax=args.align_mode,
-                                                                                       refer=args.refer,
-                                                                                       fastq=args.fastq,
-                                                                                       name=file_name,
-                                                                                       sam=save_path + file_name + '.sam',
-                                                                                       bam=save_path + file_name + '.bam',
-                                                                                       log=save_path + file_name + '_alignment_summary.log')
-    subprocess.run(cmd, shell=True, check=True, stdout=subprocess.PIPE)
+             awk '!/^@/' {sam} | cut -f 3 | sort | uniq -c | sort -n >> {log}""".format(thread=args.thread,
+                                                                                       ax=shlex.quote(args.align_mode),
+                                                                                       refer=shlex.quote(args.refer),
+                                                                                       fastq=fastq_inputs,
+                                                                                       name=shlex.quote(file_name),
+                                                                                       sam=sam,
+                                                                                       bam=bam,
+                                                                                       log=log)
+    subprocess.run(['bash', '-eo', 'pipefail', '-c', cmd], check=True)
 
 
 def extract_reads_by_name(args, save_path, file_name):
-    cmd = """cat {sam} | grep -v ^@ | cut -f1,3 | grep -v "*" | cut -f1 | sort | uniq > {name_lst}
-             seqtk subseq {fastq} {name_lst} | seqtk seq -l0 > {mapped_fastq}""".format(fastq=args.fastq,
-                                                                                        sam=save_path + file_name + '.sam',
-                                                                                        name_lst=save_path + file_name + '.mapped.lst',
-                                                                                        mapped_fastq=save_path + file_name + '.mapped.fastq')
-    subprocess.run(cmd, shell=True, check=True, stdout=subprocess.PIPE)
+    sam = shlex.quote(save_path + file_name + '.sam')
+    name_lst = shlex.quote(save_path + file_name + '.mapped.lst')
+    mapped_fastq = shlex.quote(save_path + file_name + '.mapped.fastq')
+    cmd = """samtools view -F 4 {sam} | cut -f1 | sort -u > {name_lst}
+             seqtk subseq {fastq} {name_lst} | seqtk seq -l0 > {mapped_fastq}""".format(fastq=shlex.quote(args.fastq),
+                                                                                        sam=sam,
+                                                                                        name_lst=name_lst,
+                                                                                        mapped_fastq=mapped_fastq)
+    subprocess.run(['bash', '-eo', 'pipefail', '-c', cmd], check=True)
 
     if args.pe_fastq is not None:
-        cmd = "seqtk subseq {fastq} {name_lst} | seqtk seq -l0 > {mapped_fastq}".format(fastq=args.pe_fastq,
-                                                                                        name_lst=save_path + file_name + '.mapped.lst',
-                                                                                        mapped_fastq=save_path + file_name + '.read2.mapped.fastq')
-        subprocess.run(cmd, shell=True, check=True, stdout=subprocess.PIPE)
+        cmd = "seqtk subseq {fastq} {name_lst} | seqtk seq -l0 > {mapped_fastq}".format(
+            fastq=shlex.quote(args.pe_fastq),
+            name_lst=name_lst,
+            mapped_fastq=shlex.quote(save_path + file_name + '.read2.mapped.fastq'),
+        )
+        subprocess.run(['bash', '-eo', 'pipefail', '-c', cmd], check=True)
 
 
 def get_name(args):
@@ -69,13 +81,13 @@ def get_name(args):
 
     split = re.split(r'/', args.fastq)
     file_name = split[-1]
-    file_name = re.split(r'(.fastq|.fq|.fasta|.fa)', file_name)[0]
+    file_name = re.sub(r'\.(?:fastq|fq|fasta|fa)(?:\.gz)?$', '', file_name)
 
     if not save_path:
         if not split[1:]:
             save_path = './'
         else:
-            save_path = "".join(split[0:-1])
+            save_path = os.path.dirname(args.fastq)
 
     if not os.path.isdir(save_path):
         os.mkdir(save_path)

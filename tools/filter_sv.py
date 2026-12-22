@@ -30,12 +30,12 @@ def _get_sv_support(info_field):
     如果都没有，返回 None（后面用一个保守策略处理）。
     """
     # Sniffles2: INFO 里有 SUPPORT=XX
-    m = re.search(r'SUPPORT=(\d+)', info_field)
+    m = re.search(r'(?:^|;)SUPPORT=(\d+)(?:;|$)', info_field)
     if m:
         return int(m.group(1))
 
     # 一些旧 pipeline: INFO 里有 RE=XX
-    m = re.search(r'RE=(\d+)', info_field)
+    m = re.search(r'(?:^|;)RE=(\d+)(?:;|$)', info_field)
     if m:
         return int(m.group(1))
 
@@ -43,7 +43,7 @@ def _get_sv_support(info_field):
     return None
 
 
-def filter_sv(vcf_file, save_path, sv_percent):
+def filter_sv(vcf_file, save_path, sv_percent, approved=None):
     vcf = vcf_file
     file_name = re.split(r'/', vcf)[-1]
     file_name = re.split(r'.vcf', file_name)[0]
@@ -77,6 +77,8 @@ def filter_sv(vcf_file, save_path, sv_percent):
                 continue
 
             umi_name = line[2]
+            if approved is not None and umi_name not in approved:
+                continue
             # UMI 名字类似 "32_5end_AACAGTGCTGCT"，前面的 32 是 read_count
             try:
                 read_count = int(re.split(r'_', umi_name)[0])
@@ -86,6 +88,11 @@ def filter_sv(vcf_file, save_path, sv_percent):
 
             info = line[7]
             sv_read_count = _get_sv_support(info)
+            if approved is not None:
+                if sv_read_count is None:
+                    continue
+                if sv_read_count > read_count:
+                    raise ValueError('SV support exceeds group size: '+umi_name)
 
             # 如果 read_count 异常（0 或负数），这条记录没法用比例过滤
             if read_count <= 0:

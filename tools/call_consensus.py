@@ -162,8 +162,16 @@ def single_cmd(file, file_name, thread, save):
 
 
 def parallel_run(args):
-    file_regex = args.save_path + '/grouped_reads/perfect_umi/*/*.fastq'
-    file_list = glob.glob(str(file_regex))
+    perfect_dir = os.path.join(args.save_path, 'grouped_reads', 'perfect_umi')
+    file_list = sorted(
+        f for f in (
+            glob.glob(os.path.join(perfect_dir, '*.fastq.gz'))
+            + glob.glob(os.path.join(perfect_dir, '*.fastq'))
+        )
+        if not (f.endswith('.read2.fastq.gz') or f.endswith('.read2.fastq'))
+    )
+    if not file_list:
+        file_list = sorted(glob.glob(os.path.join(perfect_dir, '*', '*.fastq')))
     thread = args.thread
     sub_thread = args.sub_thread
     save = args.save_path + '/consensus'
@@ -178,8 +186,7 @@ def parallel_run(args):
     if len(file_list) >= 1:
         p = multiprocessing.Pool(thread)
         for file in file_list:
-            file_name = re.split(r'/', file)[-1]
-            file_name = re.split(r'.fastq', file_name)[0]
+            file_name = re.sub(r'\.fastq(\.gz)?$', '', os.path.basename(file))
             read_count = re.split(r'_', file_name)[0]
 
             if int(read_count) >= args.threshold:
@@ -189,8 +196,8 @@ def parallel_run(args):
         p.join()
 
     else:
-        sys.stderr.write('\nERROR!  No fastq file detected in %s/grouped_reads/perfect_umi/*/*.fastq\n'
-                         'ERROR!  Please check input folder\n' % args.save_path)
+        sys.stderr.write('\nERROR!  No fastq file detected in %s\n'
+                         'ERROR!  Please check input folder\n' % perfect_dir)
         sys.exit(1)
 
 

@@ -1,652 +1,250 @@
 # VAULT
- Variant Analysis with UMI for Long-read Technology (VAULT)
 
-VAULT is a tool for analyzing UMI-labeled reads, works for both error-prone long reads and accurate single-end/paired-end short reads.
-<p align="center">
-<img src="https://github.com/milesjor/VAULT/blob/master/example/pic/compare.png" width="600"/>
-</p>
+**Variant Analysis with UMI for Long-read Technology**
 
-More detail: [Long-read Individual-molecule Sequencing Reveals CRISPR-induced Genetic Heterogeneity in Human ESCs](https://genomebiology.biomedcentral.com/articles/10.1186/s13059-020-02143-8)
+VAULT groups amplicon reads by unique molecular identifier (UMI). Use the
+main command to call variants in individual groups against a common reference,
+or run grouping alone and use `vault vdj` to characterize IGH rearrangements.
+The two analyses share grouped FASTQ files but do not require each other's results.
 
-## INSTALLATION
-### Prerequisites
-Miniconda or Anaconda is required. Miniconda is recommended for a lightweight
-installation. For Linux x86_64, install the latest Miniconda release:
-```
-mkdir -p "$HOME/miniconda3"
-cd "$HOME/miniconda3"
-wget https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh
-bash Miniconda3-latest-Linux-x86_64.sh \
-        -b \
-        -u \
-        -p "$HOME/miniconda3"
-rm Miniconda3-latest-Linux-x86_64.sh
-"$HOME/miniconda3/bin/conda" init bash
-source "$HOME/.bashrc"
-```
+## Installation
 
-### Download the VAULT package
-```
-git clone https://github.com/milesjor/VAULT.git
-cd ./VAULT/
-```
+From the unpacked VAULT directory, on a Unix-like system with Conda:
 
-### Install all required modules
-VAULT keeps only portable source code in the repository. Platform-specific or
-machine-specific copies of cutadapt and Sniffles are not bundled. External
-command-line tools should be installed in a conda environment, available in
-`PATH`, or passed explicitly with command-line options.
-
-Generic installation from the provided environment file:
-```
-conda env create --name vault --file ./tools/vault_env.yaml
+```bash
+conda env create -n vault -f tools/vault_env.yaml
 conda activate vault
+python ./vault -h
 ```
 
-### Legacy tool installation
-For the original VAULT/iMiGseq workflow, `cutadapt 2.7` and
-`Sniffles1 1.0.12b` are the recommended legacy tools. These versions best match
-the UMI-grouped-read design of VAULT and the behavior used when the pipeline was
-originally tuned.
+Run the commands below from this directory. Use a separate output directory
+for each sample and parameter set. Avoid spaces and shell metacharacters in paths.
+Use unique read IDs (the first token in each FASTQ header), one sequence and one
+quality line per record. Gzip-compressed FASTQ is supported.
 
-Newer versions, such as cutadapt 5.x and Sniffles2, can be used through
-`--cutadapt_path`, `--sv_caller`, and `--sniffles_path`, but they are not the
-preferred defaults for reproducing the original VAULT behavior. cutadapt 5.x may
-change adapter-matching or output behavior in edge cases, and Sniffles2 is a
-substantially redesigned SV caller optimized for modern long-read sample-level
-or population-level SV analysis. VAULT instead performs per-UMI analysis, where
-each grouped FASTQ may contain only a small number of reads derived from the
-same original molecule. For this reason, Sniffles1 is usually a better match for
-VAULT's small UMI-group SV calling strategy.
+| Analysis | Requirements |
+|---|---|
+| UMI adapter matching | Cutadapt and seqtk. For the example workflow use Cutadapt 2.7. |
+| Reference-based calls | minimap2, samtools and bcftools. For long reads also install Sniffles separately. |
+| IGH clonotyping | IgBLAST with organism data, V/D/J databases and matching auxiliary file. The Conda environment includes edlib and pyspoa. |
+| Separate assembly command | Canu and Medaka; these are not required for per-UMI IGH consensus. |
 
-Linux: install `cutadapt 2.7` and `Sniffles1 1.0.12` directly in a
-Python 3.7.8 conda environment:
-```
-conda create -n vault_legacy_py37 \
-        -c conda-forge \
-        -c bioconda \
-        --override-channels \
-        python=3.7.8 \
-        cutadapt=2.7 \
-        sniffles=1.0.12
+The environment file installs a platform-compatible Cutadapt, not necessarily
+2.7. To use separate executables, set the variables below or pass
+`--cutadapt_path` and `--sniffles_path` directly. Sniffles 1 is the default
+(command syntax tested with 1.0.12b). For Sniffles 2, use
+`--sv_caller sniffles2 --sniffles_path /path/to/sniffles`.
 
-conda activate vault_legacy_py37
-cutadapt --version
-sniffles -h | head
-
-export VAULT_CUTADAPT27="$HOME/miniconda3/envs/vault_legacy_py37/bin/cutadapt"
-export VAULT_SNIFFLES1="$HOME/miniconda3/envs/vault_legacy_py37/bin/sniffles"
-"$VAULT_CUTADAPT27" --version
-"$VAULT_SNIFFLES1" -h | head
+```bash
+export VAULT_CUTADAPT27=/path/to/cutadapt
+export VAULT_SNIFFLES1=/path/to/sniffles
 ```
 
-macOS Apple Silicon: `cutadapt 2.7` is not available as a native `osx-arm64`
-Bioconda package. Create an `osx-64` conda environment instead. Rosetta is
-required to run the x86_64 executable on Apple Silicon.
-```
-CONDA_SUBDIR=osx-64 conda create -n vault_legacy_py37 \
-        -c conda-forge \
-        -c bioconda \
-        --override-channels \
-        python=3.7.8 \
-        cutadapt=2.7
+## Quick start
 
-conda activate vault_legacy_py37
-conda config --env --set subdir osx-64
-cutadapt --version
-export VAULT_CUTADAPT27="$HOME/miniconda3/envs/vault_legacy_py37/bin/cutadapt"
+Run the included nanopore example with an explicit adapter error tolerance:
+
+```bash
+python ./vault \
+  -q example/nanopore_reads.fastq.gz -r example/reference.fa \
+  -u CATCTTACGATTACGCCAACCACTGCGGNNNNNTGNNNNNGACACATTCTCCCAGGCCCTACTT \
+  -s run_panx1 -a map-ont -e 0.08 -T 5 -t 4 -b 1 \
+  --minlength 300 --maxlength 20000 --unmapped_reads --group_filter
 ```
 
-macOS Apple Silicon: `Sniffles1 1.0.12b` usually needs a local source build.
-Install the binary inside the user's `VAULT/legacy_tools` folder. Homebrew
-LLVM/OpenMP helps avoid Apple Clang OpenMP build failures.
-```
-export VAULT_DIR="$HOME/path/to/VAULT"
-cd "$VAULT_DIR"
+Use your own adapter sequence for other libraries. Include both fixed flanks,
+use N for each random base, and retain fixed spacers inside the UMI. For paired
+short reads use `-a sr -q R1.fastq.gz -p R2.fastq.gz` with matching IDs in the
+same order. The short-read workflow skips structural variant calling.
 
-brew install llvm libomp cmake
+## Main options
 
-mkdir -p legacy_tools
-git clone https://github.com/fritzsedlazeck/Sniffles.git \
-        legacy_tools/Sniffles-v1.0.12b
-cd legacy_tools/Sniffles-v1.0.12b
-git checkout v1.0.12b
+| Option | Meaning |
+|---|---|
+| `-s` | Fresh sample output directory for the main command. |
+| `-r` | Analysis reference FASTA. Optional for grouping alone without mapping. |
+| `-e auto` | Estimate adapter matching tolerance from sampled alignments; fallback 0.08. A number overrides it. |
+| `--unmapped_reads` | Despite its name, preselect **mapped** reads before UMI extraction. |
+| `-T` | Minimum exact group size: 5 for full analysis, 2 for grouping alone. |
+| `-t`, `-b` | Concurrent groups during variant calling and threads requested per external tool, respectively. Start with `-t 4 -b 1`. |
+| `--only_group_reads` | Stop after writing grouped FASTQs. |
+| `--umiCluster` | Optional read rescue during grouping; off by default. |
+| `--group_filter` | Exclude low-confidence groups during variant analysis; off by default. |
+| `-F`, `-f` | Minimum DP4 non-reference fraction per small variant (0.67) and SV support fraction (0.5). |
 
-perl -0pi -e \
-        's/#if defined\(MACOS\) \|\| defined\(TARGET_OS_MAC\)/#if defined(MACOS)/' \
-        lib/zlib-1.2.7/zutil.h
+### Grouping and read rescue
 
-export CC=/opt/homebrew/opt/llvm/bin/clang
-export CXX=/opt/homebrew/opt/llvm/bin/clang++
-export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
+Concordant UMI observations from one template count once. Conflicting tags
+are excluded. Only groups meeting `-T` by exact matches can become output
+groups. With `--umiCluster`, a below-threshold UMI can contribute reads to
+one eligible group if a single random-base substitution, depth, error model
+and base qualities support the assignment. This does not create additional
+molecules. Check `correction.tsv` and compare with an exact-only run before
+interpreting rare variants. Nearby UMIs can represent distinct molecules.
 
-cmake \
-        -S . \
-        -B build \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-        -DCMAKE_C_COMPILER=/opt/homebrew/opt/llvm/bin/clang \
-        -DCMAKE_CXX_COMPILER=/opt/homebrew/opt/llvm/bin/clang++ \
-        -DCMAKE_CXX_STANDARD=11 \
-        -DCMAKE_CXX_STANDARD_REQUIRED=ON \
-        -DOpenMP_C_FLAGS="-Xpreprocessor -fopenmp -I/opt/homebrew/opt/libomp/include" \
-        -DOpenMP_CXX_FLAGS="-Xpreprocessor -fopenmp -I/opt/homebrew/opt/libomp/include" \
-        -DOpenMP_C_LIB_NAMES=omp \
-        -DOpenMP_CXX_LIB_NAMES=omp \
-        -DOpenMP_omp_LIBRARY=/opt/homebrew/opt/libomp/lib/libomp.dylib \
-        -DCMAKE_EXE_LINKER_FLAGS="-L/opt/homebrew/opt/libomp/lib -lomp"
+### Variant filters
 
-cmake --build build --parallel
-mkdir -p ../sniffles1-v1.0.12b/bin
-cp "$(find . -type f -perm -111 -name sniffles | head -n 1)" \
-        ../sniffles1-v1.0.12b/bin/sniffles
-cd ../..
+For VCF INFO/DP4=a,b,c,d, ALTC=c+d and VARP=(c+d)/(a+b+c+d), rounded
+to two decimals. This measures pooled non-reference support at the site,
+not the fraction of all reads in the group. The site filter excludes
+QUAL <10, DP <3, IMF <0.5 where present, VARP below `-F`, or ALTC <3.
 
-export VAULT_SNIFFLES1="$VAULT_DIR/legacy_tools/sniffles1-v1.0.12b/bin/sniffles"
-"$VAULT_SNIFFLES1" -h | head
-```
+With `--group_filter`, non-INDEL records with ALTC >1 and VARP <0.90
+contribute to a group screen. Pool their non-reference counts over their
+combined DP4 depth to obtain p. Compute the sample standard deviation s of
+their VARPs (zero for one record). Round both to two decimals. Exclude the
+group only if 0.35 < p < 0.65 and s < 0.40. Groups without eligible records
+pass. The group decision is independent of `-F`.
 
-You can keep these exports in the shell before running VAULT:
-```
-export VAULT_DIR="$HOME/path/to/VAULT"
-export VAULT_CUTADAPT27="$HOME/miniconda3/envs/vault_legacy_py37/bin/cutadapt"
-export VAULT_SNIFFLES1="$VAULT_DIR/legacy_tools/sniffles1-v1.0.12b/bin/sniffles"
-python ./vault ... --sv_caller sniffles1
+## IGH clonotyping
+
+Group reads first. This example uses the adapter matching the included
+[primer panel](tools/igh_primers_default.tsv). Replace it for your library.
+
+```bash
+python ./vault --only_group_reads -T 2 -s sample -q reads.fastq.gz \
+  -u CATCTTACGATTACGCCAACCACTGNNNNNTGNNNNNCTTACCTGAGGAGACGGTGACC
 ```
 
-Or pass the executables explicitly for a single run:
-```
-python ./vault ... \
-        --cutadapt_path "$HOME/miniconda3/envs/vault_legacy_py37/bin/cutadapt" \
-        --sv_caller sniffles1 \
-        --sniffles_path "$VAULT_DIR/legacy_tools/sniffles1-v1.0.12b/bin/sniffles"
+Set the IgBLAST paths for your installation. Database arguments are BLAST
+database prefixes, not FASTA files. Use a fresh `-o` for each run.
+
+```bash
+db=/path/to/human_IGH
+python ./vault vdj --mode perumi -s sample -o sample/vdj \
+  --igblastn /path/to/igblastn --threads 8 \
+  --germV "${db}V" --germD "${db}D" --germJ "${db}J" \
+  --auxiliary_data /path/to/human_gl.aux \
+  --do_consensus --consensus_top_k 5 --consensus_top_p 5
 ```
 
-For Sniffles2, use the same pattern with `--sv_caller sniffles2`,
-`--sniffles_path /path/to/sniffles2`, or `$VAULT_SNIFFLES2`.
+* For multiplex J primers, use `--primer_panel panel.tsv` instead of `-u`
+  for single-end grouping and supply the same panel to `vdj`. Follow the
+  bundled TSV format: role, id, core5to3, full5to3. IUPAC bases are supported.
+* In V2 per-UMI human IGH mode the genomic J screen is on by default.
+  `tools/human_ighj_hg38.fa` contains the reverse complement of UCSC hg38
+  chr14:105863048-105865608 (1-based inclusive, 2561 bases; IGHJ1-6 with
+  intervening sequence and flanks). This is separate from the required
+  `--germJ` IgBLAST database. Override with `--j_locus oriented_J.fa` for
+  a different reference, or use `--no_j_locus` to disable the screen.
+  Non-human runs have no automatic reference. The screen flags inserts
+  >=100 nt with <=5% edit distance to a genomic substring. This heuristic
+  does not establish rearrangement status. See `run_metadata.json` for the
+  reference path, source and file SHA-256.
+* Reads are oriented and split by amplicon structure within each UMI.
+  SPOA consensus precedes primer trimming and IgBLAST. Defaults require
+  two reads per UMI and two supporting reads per structure.
+* Clones are grouped in three order-independent layers inside each
+  `(signature_kind, CDR3nt or junction_nt)` candidate family (CDR3 first,
+  junction otherwise; never mixing types or unproven `j_anchor` records):
+  distinct J candidate sets (e.g. `IGHJ4,IGHJ5`) are retained as independent
+  clonotypes rather than narrowed or collapsed by single-UMI noise, while
+  compatible nonempty V sets (e.g. FR1/FR2 vs FR3 resolution differences) are
+  merged only within sequence-compatible, non-bridging components (and D when
+  `--include_d` is set). Each UMI is classified into `RESOLVED`,
+  `GENE_AMBIGUOUS` (normal reportable clonotype with multi-gene candidate set),
+  `SHARED_UNRESOLVED` (e.g. V-less calls compatible with ≥2 distinct V clones,
+  recorded in `ambiguous_signatures.tsv` and retained in family totals without
+  double-counting), or `QC_FAILED`. Only J anchors without a CDR3 or junction
+  remain diagnostic even when genomic screening is disabled. Missing FR remains
+  a QC failure. A partial signature with no compatible target remains a
+  separate candidate. `--min_vless_freq` still applies to V-less candidates.
+  Missing D alone cannot resolve D when `--include_d` is enabled. Partial
+  signatures cannot bridge incompatible V or D assignments.
+* Before correction and ranking, both flanks of the exact junction are
+  checked independently, including within a single V/J signature. Only the
+  shared interval is compared, from the junction outwards. Different flank
+  pairs require at least 15 bp of combined overlap. Each side allows at most
+  `ceil(overlap * structure_edit_pct / 100)` edits, capped at 25% of that
+  side. Contradictory structures in one UMI give `flank_conflict`; UMIs with
+  insufficient flank evidence cannot be corrected into a neighbour.
+  `--strictQC` enables extra quality checks. The separate
+  `vdj --umiCluster` option corrects UMI counts **within** assigned clonotypes
+  (default off, `--umi_cluster_ratio 3`); it is not main-command read rescue.
+* With `--do_consensus`, both `RESOLVED` and `GENE_AMBIGUOUS` clonotypes are
+  eligible: rank must be at most K and percentage strictly above P when both
+  selectors are set (a single selector applies alone; omitting both selects
+  rank ≤3 and percentage >10%). In the default per-UMI workflow, `fraction`,
+  `clonotype_fraction` and `--consensus_top_p` use all eligible UMIs
+  (`denominator` = assigned roots after the V-less cutoff plus shared
+  unresolved groups, counted once). `assigned_fraction` instead uses only
+  assigned roots (`assigned_denominator`, also `final` in the QC summary).
+* Each independent root votes at most once per structure and once across
+  cores. In `membership.tsv`, `vote` refers to the structure. A non-empty
+  `core_id` identifies the representative used for that core; `core_exact=1`
+  means both flanks and the junction match the entire core contiguously.
+  `core_umi` and `core_exact_umi` count these representatives and matches.
+  `core_status` distinguishes `NOT_SELECTED`, `NO_VJ_SPAN` (no usable V-J
+  coordinates), `NO_UNIQUE_ANCHOR`, `PARTIAL` (missing roots or insufficient
+  flanks), `NO_EXACT_SUPPORT` (review before use) and `OK`.
+  No missing V sequence is inferred.
+* In `vdj_core.support.tsv`, `covered_umi` excludes gaps, `support_fraction`
+  divides base matches by covered UMIs, `coverage_fraction` divides covered
+  UMIs by total UMIs, and `overall_support` divides matches by total UMIs.
+  `terminal_gap_umi` is the subset of `gap_umi` at the outer ends of the alignment.
+  Consensus sequences are MRD target candidates and require downstream
+  specificity and sensitivity validation (see EuroMRD 2024 guidelines). Full
+  amplicons include primer and UMI bases; use trimmed or VDJ sequences for
+  insert comparisons.
 
-Check the core tools:
-```
-python ./vault --help
-cutadapt --version
-minimap2 --version
-samtools --version
-bcftools --version
-seqtk 2>&1 | head
-```
+## Restarting per-group variant calls
 
-Without explicit paths, VAULT searches:
-```
-cutadapt:  --cutadapt_path, then $VAULT_CUTADAPT27, then cutadapt in PATH
-Sniffles1: --sniffles_path, then $VAULT_SNIFFLES1, then sniffles in PATH
-Sniffles2: --sniffles_path, then $VAULT_SNIFFLES2, then sniffles in PATH
-```
+Use `vault perumi` with the same grouped inputs and calling parameters.
+A group is reused only if its `.complete.json` matches the reference, FASTQ,
+caller settings, tool fingerprints and validated BAM/index, coverage and VCFs.
+Missing or damaged results are recomputed. Failed workers leave diagnostic
+staging folders outside `perfect_umi`. Use separate output directories for
+unrelated samples and different alignment modes. For read extraction with
+paired inputs, a mapped record (SAM flag 0x4 clear) retains both mates sharing
+the same read name. An unmapped record with a reference name is not a hit.
 
-On macOS, or whenever multiple Python environments are installed, explicit
-Python invocation can be safer:
-```
-cd /path/to/VAULT
-conda run -n vault python ./vault --help
-```
+## Outputs
 
-Optional: add VAULT to your PATH
-```
-cat >> "$HOME/.bashrc" <<'EOF'
+Paths below are relative to the sample directory or the specified VDJ output.
 
-# VAULT added
-# !!! -> modify below path to match your installation!
-export VAULT_DIR="/path/to/VAULT"
-export PATH="$PATH:$VAULT_DIR"
-export VAULT_CUTADAPT27="$HOME/miniconda3/envs/vault_legacy_py37/bin/cutadapt"
-export VAULT_SNIFFLES1="$HOME/miniconda3/envs/vault_legacy_py37/bin/sniffles"
-# export VAULT_SNIFFLES1="$VAULT_DIR/legacy_tools/sniffles1-v1.0.12b/bin/sniffles"
-EOF
+| Path | Contents |
+|---|---|
+| `grouped_reads/perfect_umi/` | FASTQ per retained group; file prefixes give template counts. |
+| `grouped_reads/groups.tsv`, `assignments.tsv.gz` | Group depths and read-to-group mapping. |
+| `grouped_reads/grouping.json` or `panel_grouping.json` | Completion, calibration and retained counts. |
+| `per_umi_process/perfect_umi/` | Per-group alignments, coverage and calls. |
+| `per_umi_process/pass.group.lst`, `wrong.group.lst` | Retained and rejected groups. |
+| `per_umi_process/pass_snv_from_perfect_umi.flt.vcf` | Final small variants, including indels. |
+| `per_umi_process/summary/snv_vaf.tsv` | Groups supporting a single SNV allele divided by passing groups at depth ≥3 at that site. |
+| `report.html`, `clonotype.summary.tsv`, `clonotype.all.tsv` | Reportable and full clonotype tables with `gene_resolution`, `clonotype_umi_count`/`clonotype_fraction`, `family_umi_count`/`family_fraction`, `prelim_denominator`/`prelim_fraction`. Hidden rows have rank 0 and blank final fraction. |
+| `family_summary.tsv` | Layer-1 `(kind, nt)` candidate family UMI totals separated into `RESOLVED`, `GENE_AMBIGUOUS`, and `SHARED_UNRESOLVED`. |
+| `J_anchor_only.tsv`, `J_locus_only.tsv` | Diagnostic structures, not molecule counts. These tables can overlap. |
+| `filtered_umi.tsv`, `ambiguous_signatures.tsv` | Excluded groups and `SHARED_UNRESOLVED` signatures with candidate clone lists. |
+| `umi_group_calls.tsv`, `structure_calls.tsv` | Per-group decisions (including `gene_resolution`) and structure annotations. |
+| `consensus/clone_*/` | Selected clone consensus FASTAs (`amplicon`, `trimmed`, `vdj`, `vdj_core`), per-base core support (`vdj_core.support.tsv`), structure support and membership. Rank IDs are local to a run. |
 
-source "$HOME/.bashrc"
-```
+## Additional commands
 
-## PACKAGE STRUCTURE
-Current local VAULT folder layout:
-```
-VAULT/
-├── vault                         # command-line entry script
-├── vault_main.py                 # main VAULT workflow
-├── arguments.py                  # argparse definitions and subcommands
-├── variants_calling.py           # per-UMI SNV/SV calling commands
-├── check_umi.sh                  # shell-based UMI extraction helper
-├── tools/
-│   ├── call_consensus.py         # consensus subcommand
-│   ├── change_VCF_pos.py         # position subcommand
-│   ├── draw_circos.py            # circos subcommand
-│   ├── summarize_data.py         # summarize subcommand
-│   ├── umi_group_filter.py       # filter subcommand
-│   ├── vaf_calculator.py         # vaf subcommand
-│   ├── per_umi_variant.py        # perumi subcommand
-│   ├── vdj_mrd.py                # vdj subcommand
-│   ├── cutadapt27.py             # cutadapt resolver/helper
-│   ├── sniffles1.py              # Sniffles1/Sniffles2 resolver/helper
-│   ├── extract_mapped_reads.py
-│   ├── filter_sv.py
-│   ├── read_length_filter.py
-│   ├── snv_location.py
-│   ├── vcf_to_matrix.py
-│   ├── pS_pN_count.py
-│   ├── vault_env.yaml
-│   └── vertebrate_mitochondrial_code.txt
-├── legacy_tools/                  # optional user-built legacy tools
-│   └── sniffles1-v1.0.12b/bin/sniffles
-└── example/
-    ├── nanopore_reads.fastq.gz
-    ├── reference.fa
-    └── pic/
-```
+Use `python ./vault COMMAND -h` for all arguments.
 
-## USAGE
-<p align="center">
-<img src="https://github.com/milesjor/VAULT/blob/master/example/pic/vault_pipeline.png" width="600"/>
-</p>
+| Command | Purpose |
+|---|---|
+| `perumi` | Call variants from existing grouped FASTQs. |
+| `summarize` | Generate sample summaries. |
+| `filter` | Apply group filtering to an existing per_umi_process directory. |
+| `vaf` | Calculate molecular SNV frequencies. |
+| `vdj` | Annotate IGH rearrangements and report clonotypes. |
+| `consensus` | Assemble individual groups with Canu and Medaka. |
+| `position` | Convert VCF coordinates between analysis and standard references. |
+| `circos` | Prepare tracks for circular plots. |
 
-### The parameters of VAULT
-Users can use the following command to print out the full usage:
-```
-./vault -h
-```
-If VAULT is added in your PATH:
-```
-vault -h
-```
+For example, after grouping a reference-based library in `sample`:
 
-On the current macOS workstation, the safest non-interactive form is:
-```
-conda run -n py310 python ./vault --help
-```
-
-A list of available parameters:
-```
-usage: vault [-h] [-v] [-u UMI_ADAPTER] [-s SAVE_PATH] [-r REFER] [-q FASTQ]
-             [-e ERROR] [-t THREAD] [-T THRESHOLD] [-b BASH_THREAD]
-             [-F ALLELE_FREQ] [-f SV_FREQ] [-p PE_FASTQ]
-             [-a {lr:hq,sr,map-ont,map-pb}] [--minlength MINLENGTH]
-             [--maxlength MAXLENGTH] [--unmapped_reads] [--group_filter]
-             [--silence] [--only_group_reads]
-             [--cutadapt_path CUTADAPT_PATH]
-             [--sv_caller {sniffles1,sniffles2}]
-             [--sniffles_path SNIFFLES_PATH]
-             [--sniffles_min_support SNIFFLES_MIN_SUPPORT]
-             {summarize,consensus,position,circos,filter,vaf,perumi,vdj} ...
-
-VAULT: analysis of UMI-labeled reads in IDMseq and iMiGseq.
-
-options:
-  -h, --help            show this help message and exit
-  -v, --version         show the current version
-
-subcommands:
-  valid subcommands
-
-  {perumi,vdj,summarize,consensus,position,circos,filter,vaf}
-                        additional help
-    perumi              run per-UMI variant calling on existing grouped FASTQ files
-    vdj                 detect IGH VDJ clonotypes (MRD) using IgBLAST
-    summarize           summarize the result of a VAULT run
-    consensus           get consensus sequence from VAULT result
-    position            liftover VAULT VCF coordinates to a standard reference
-    circos              prepare data for circos (used in iMiGseq)
-    filter              filter out low-confidence UMI groups
-    vaf                 calculate variant allele frequency (VAF) based on UMI group counts
-
-Required options:
-  -u UMI_ADAPTER, --umi_adapter UMI_ADAPTER
-                        UMI adapter sequence; NNNATGCNNN-like region is
-                        automatically treated as UMI
-  -s SAVE_PATH, --save_path SAVE_PATH
-                        path/to/save/ (VAULT result folder)
-  -r REFER, --refer REFER
-                        path/to/ref.fa (reference sequence; not required when
-                        --only_group_reads is set)
-  -q FASTQ, --fastq FASTQ
-                        path/to/reads.fastq or .fastq.gz
-
-Optional options:
-  -e ERROR, --error ERROR
-                        error tolerance rate in UMI analysis (depends on
-                        sequencing error rate) [0.08]
-  -t THREAD, --thread THREAD
-                        number of parallel workers (Python/multiprocessing)
-                        [5]
-  -T THRESHOLD, --threshold THRESHOLD
-                        minimal read number per UMI group for variant analysis
-                        [5]
-  -b BASH_THREAD, --bash_thread BASH_THREAD
-                        thread count for bash-based tools (minimap2, bcftools,
-                        sniffles, etc.) [1]
-  -F ALLELE_FREQ, --allele_freq ALLELE_FREQ
-                        allele frequency cutoff for SNV filtering in final
-                        aggregation [0.67]
-  -f SV_FREQ, --sv_freq SV_FREQ
-                        allele frequency cutoff for SV filtering in final
-                        aggregation [0.5]
-  -p PE_FASTQ, --pe_fastq PE_FASTQ
-                        read2.fastq for Illumina paired-end sequencing
-  -a {lr:hq,sr,map-ont,map-pb}, --align_mode {lr:hq,sr,map-ont,map-pb}
-                        alignment mode for minimap2: -ax
-                        [lr:hq|sr|map-ont|map-pb] [map-ont]
-  --minlength MINLENGTH
-                        filter FASTQ reads shorter than this length [0:
-                        disabled]
-  --maxlength MAXLENGTH
-                        filter FASTQ reads longer than this length [0:
-                        disabled]
-  --unmapped_reads      extract mapped reads (via minimap2) before UMI
-                        analysis
-  --group_filter        filter out low-confidence UMI groups in final
-                        aggregation
-  --silence             hide per-UMI variant-calling progress messages
-  --only_group_reads    only perform UMI analysis and per-UMI FASTQ grouping;
-                        skip downstream per-UMI variant calling and final
-                        summarization
-  --cutadapt_path CUTADAPT_PATH
-                        path to a specific cutadapt executable; if not
-                        provided, VAULT will try $VAULT_CUTADAPT27, then
-                        cutadapt in PATH
-  --sv_caller {sniffles1,sniffles2}
-                        SV caller command style for long-read modes
-                        [sniffles1]
-  --sniffles_path SNIFFLES_PATH
-                        path to a specific sniffles executable
-  --sniffles_min_support SNIFFLES_MIN_SUPPORT
-                        minimum supporting reads for Sniffles SV calling [3]
-
-See https://github.com/milesjor/VAULT for more details.
+```bash
+python ./vault perumi -s sample -r reference.fa -t 4 -b 1 --group_filter
+python ./vault summarize -s sample -q reads.fastq.gz -r reference.fa
+python ./vault vaf -s sample/per_umi_process -n sample
 ```
 
-### Subcommands
-Current VAULT subcommands:
+Use a fresh sample directory when changing inputs or references. The standalone
+filter rewrites derived files; run it on a copy and regenerate summaries and VAF.
 
-| Subcommand | Purpose |
-| --- | --- |
-| `perumi` | Run per-UMI variant calling on existing grouped FASTQ files without redoing UMI extraction/grouping. |
-| `vdj` | Detect IGH VDJ clonotypes for MRD workflows using IgBLAST; optional consensus uses minimap2/racon and medaka. |
-| `summarize` | Summarize a finished VAULT run, including read counts, molecule counts, SNV/SV loads, and coverage statistics. |
-| `consensus` | Generate per-UMI consensus sequences from VAULT results using canu and medaka. |
-| `position` | Lift over VAULT VCF coordinates from the VAULT analysis reference to a standard reference genome using minimap2; supports linear amplicons and clean two-block split alignments such as circular mtDNA references. |
-| `circos` | Prepare depth and VCF-derived files for circos-style iMiGseq plots. |
-| `filter` | Filter low-confidence UMI groups after VAULT analysis. |
-| `vaf` | Calculate SNV variant allele frequency from UMI group counts. |
+## Citation and license
 
-To print help for each subcommand:
-```
-python ./vault summarize --help
-python ./vault consensus --help
-python ./vault position --help
-python ./vault circos --help
-python ./vault filter --help
-python ./vault vaf --help
-python ./vault perumi --help
-python ./vault vdj --help
-```
-
-## EXAMPLE
-
-### Command
-```
-python ./vault -u CATCTTACGATTACGCCAACCACTGCGGNNNNNTGNNNNNGACACATTCTCCCAGGCCCTACTT \
-        -q ./example/nanopore_reads.fastq.gz \
-        -s ./example/result \
-        -r ./example/reference.fa \
-        -e 0.11 \
-        -a map-ont \
-        --minlength 300 \
-        --maxlength 20000 \
-        --unmapped_reads \
-        --group_filter \
-        -t 4 \
-        -b 1
-```
-
-After a full main run finishes, VAULT automatically runs:
-```
-python ./vault summarize \
-        -q ./example/nanopore_reads.fastq.gz \
-        -s ./example/result \
-        -r ./example/reference.fa \
-        --unmapped_reads \
-        -T 0.01
-```
-and prints the summary to the screen. Users can also run `vault summarize`
-manually later with the same FASTQ, reference, result folder, and
-`--unmapped_reads` setting used in the main run. The automatic summary is
-skipped when `--only_group_reads` is used.
-
-### Results
-```
-./result/
-├── 20210622_08.46.11_vault.log             # VAULT log
-├── nanopore_reads.300-20000_alignment_summary.log   # raw reads alignment summary
-├── nanopore_reads.300-20000.bam
-├── nanopore_reads.300-20000.bam.bai
-├── nanopore_reads.300-20000.fastq
-├── nanopore_reads.300-20000.mapped.fastq   # length filtered and alignment mapped reads used in the VAULT analysis
-├── nanopore_reads.300-20000.mapped.lst
-├── nanopore_reads.300-20000.sam
-├── grouped_reads                           # FASTQ/read-name files for UMI groups
-│   ├── perfect_umi                         # analyzed per-UMI FASTQ files (*.fastq.gz)
-│   └── perfect_umi_unanalyzed              # UMI read-name lists below analysis threshold (*.lst)
-├── per_umi_process  # folder for variant analysis
-│   ├── all_snv_from_perfect_umi.vcf        # raw variant calling result for small variants
-│   ├── all_snv_from_perfect_umi.pcent.vcf  # add variant allele frequency (supported reads percentage) in the info field of vcf file
-│   ├── all_snv_from_perfect_umi.pcent.rem.vcf              # remove wrong UMI group
-│   ├── all_snv_from_perfect_umi.pcent.rem.flt.vcf          # filter by depth, quality, allele frequency
-│   ├── all_sv_from_perfect_umi.vcf         # raw variant calling result for large variants (>= 30bp)
-│   ├── all_sv_from_perfect_umi.filtered.0.67.vcf           # FINAL SV result (remove wrong UMI group and filter SVs by allele frequency [0.5])
-│   ├── all_sv_from_perfect_umi.filtered.0.67.sorted.vcf    # sort by position
-│   ├── coverage.3plus.txt                  # The region with coverage >= 3 in each UMI groups, can be used to filter out UMI groups
-│   ├── pass.group.lst                      # UMI groups that pass group_filter
-│   ├── pass_snv_from_perfect_umi.flt.vcf   # FINAL SNV and InDel result (remove wrong UMI group and filter by depth, quality, allele frequency)
-│   ├── umi_group.flt.summary.txt           # intermediate file in [--group_filter]
-│   ├── wrong.group.lst                     # UMI groups that fail in [--group_filter]
-│   ├── wrong.group.summary.txt             # intermediate file in [--group_filter] for wrong UMI groups
-│   └── perfect_umi                         # individual UMI analysis result for 5' and 3' end of reads
-└── umi_analysis
-    ├── 3end_UMIs
-    └── 5end_UMIs
-```
-
-### Individual UMI group folder
-```
-./result/per_umi_process/perfect_umi/
-├── 14_ATCGATGATTTT_AAAATCATCGAT    # 14 reads in this group, 5' UMI is ATCGATGATTTT, 3' is AAAATCATCGAT
-├── 33_GACATTGTCTGG_CCAGACAATGTC
-├── 35_5end_AACAGTGCTGCT            # 35 reads in this group, all reads from 5' UMI
-├── 5_3end_AAAAACATGGCA             # 5 reads in this group, all reads from 3' UMI
-├── 7_5end_ATTCTTGGTGTC
-├── 7_CTATGTGAAGAA_TTCTTCACATAG
-├── 8_3end_ACAAGCAAAAAA
-├── 8_AGTTGTGCCATA_TATGGCACAACT
-├── 8_CCGCGTGAGATG_CATCTCACGCGG
-├── 8_CGTTGTGTTACT_AGTAACACAACG
-├── 8_CTATTTGTCACT_AGTGACAAATAG
-├── 8_GGGTTTGGTTTG_CAAACCAAACCC
-├── 8_GTGGGTGACGGG_CCCGTCACCCAC
-├── 8_GTGTTTGTTAGA_TCTAACAAACAC
-├── 8_TCAATTGCAGAA_TTCTGCAATTGA
-├── 8_TTACTTGATTTT_AAAATCAAGTAA
-├── 8_TTGGATGGAAGT_ACTTCCATCCAA
-├── 9_AAAGATGCGCGT_ACGCGCATCTTT
-├── 9_AGAAATGATAGC_GCTATCATTTCT
-├── 9_ATCGATGGTGCG_CGCACCATCGAT
-├── 9_ATGTTTGCCAAT_ATTGGCAAACAT
-├── 9_CTAACTGCTTAT_ATAAGCAGTTAG
-├── 9_GAGAATGAGTAC_GTACTCATTCTC
-└── 9_GTTTATGTACAT_ATGTACATAAAC
-```
-
-### Additional subcommand examples
-Summarize a completed VAULT run:
-```
-python ./vault summarize \
-        -q ./example/nanopore_reads.fastq.gz \
-        -s ./example/result \
-        -r ./example/reference.fa \
-        --unmapped_reads \
-        -T 0.01
-```
-
-Run per-UMI variant calling again from existing grouped FASTQ files. This is
-useful when the main run finished UMI grouping but the variant-calling step
-failed, or when you want to change SV/SNV caller settings without repeating UMI
-extraction. Keep `grouped_reads/` and remove only the current variant-calling
-folder (`per_umi_process`) before rerunning:
-```
-rm -rf ./example/result/per_umi_process
-```
-
-```
-python ./vault perumi \
-        -s ./example/result \
-        -r ./example/reference.fa \
-        -a map-ont \
-        -t 5 \
-        -b 1 \
-        --group_filter \
-        --sv_caller sniffles1 \
-        --sniffles_path "$VAULT_DIR/legacy_tools/sniffles1-v1.0.12b/bin/sniffles"
-```
-
-Prepare circos input files:
-```
-python ./vault circos \
-        -s ./example/circos \
-        -d ./example/result/per_umi_process/all.coverage.3plus.length.txt \
-        -v ./example/result/per_umi_process/pass_snv_from_perfect_umi.flt.vcf \
-        -g hchrM.F6.UMIs
-```
-
-Correct VCF positions for downstream annotation:
-```
-python ./vault position \
-        --vcf ./example/result/per_umi_process/pass_snv_from_perfect_umi.flt.vcf \
-        --analysis_ref ./example/reference.fa \
-        --standard_ref /path/to/standard_reference.fa \
-        -s ./example/position_corrected
-```
-
-`vault position` in v1.1.0 uses reference-to-reference coordinate conversion.
-Provide the reference used by VAULT analysis with `--analysis_ref` and the
-target genome used by downstream annotation with `--standard_ref`. The command
-aligns `--analysis_ref` to `--standard_ref` with minimap2, prints the minimap2
-version and an alignment schematic, converts VCF `CHROM`, `POS`, `END`, and
-`CHR2` when present, and then randomly checks up to 20 converted variants by
-comparing coordinates and REF bases against both reference FASTA files.
-
-To convert all top-level VCF files inside an existing VAULT result folder:
-```
-python ./vault position \
-        --vault_result ./example/result \
-        --analysis_ref ./example/reference.fa \
-        --standard_ref /path/to/standard_reference.fa
-```
-
-With `--vault_result`, output is written to
-`per_umi_process/pos_correct_vcf/`. With `--vcf`, output is written to the input
-VCF directory unless `-s/--save_path` is provided. Records that cannot be mapped
-to the standard reference are written to `*_standard_ref.unmapped.vcf`; if there
-are no unmapped records, no unmapped file is created.
-
-Use `--chr_name` only when a downstream annotation tool requires a different
-chromosome name from the one in `--standard_ref`, for example:
-```
-python ./vault position \
-        --vcf ./example/result/per_umi_process/pass_snv_from_perfect_umi.flt.vcf \
-        --analysis_ref ./example/reference.fa \
-        --standard_ref /path/to/human_chrM.fa \
-        --chr_name MT \
-        -s ./example/position_corrected_for_snpeff
-```
-
-If minimap2 is not available in `PATH`, pass its executable explicitly:
-```
-python ./vault position \
-        --vcf input.vcf \
-        --analysis_ref analysis.fa \
-        --standard_ref standard.fa \
-        --minimap2_path /path/to/minimap2
-```
-
-Run IGH VDJ clonotype detection with IgBLAST. 
-```
-python ./vault vdj \
-        -s /path/to/VAULT_result_folder \
-        -u 'CATCTTACGATTACGCCAACCACTGNNNNNTGNNNNNCTTACCTGAGGAGACGGTGACC' \
-        --igblastn /path/to/igblastn \
-        --germV /path/to/human_IGHV \
-        --germD /path/to/human_IGHD \
-        --germJ /path/to/human_IGHJ \
-        --auxiliary_data /path/to/human_gl.aux \
-        --mode auto \
-        --top_k 50
-```
-
-## TIPS
-
-### 5' end UMI and 3' end UMI
-<p align="center">
-<img src="https://github.com/milesjor/VAULT/blob/master/example/pic/connect_two_end_umi.png" width="600"/>
-</p>
-
-### Tips on increasing the analyzable reads (reads with UMIs)
-To potentially improve the usable reads, VAULT offers a parameter [-e] to define the error tolerant threshold. The default value [0.08] is set based on the average sequencing error rate of Nanopore. When increasing this value, we will have more reads with UMIs. But this may compromise the confidence of UMI groups.
-
-The other parameter can be adjusted is [-u], it asks for a DNA sequence with UMI in the middle and the BLAST algorithm (cutadapt) will search for this sequence to identify UMIs. User can shorten the DNA sequence input to potentially obtain more reads with UMIs. The minimum sequence should ensure that the two flank regions (regions next to UMI, ***CATCTTACGATTACGCCAACCACTGCGG*** NNNNNTGNNNNN ***GACACATTCTCCCAGGCCCTACTT***) are unique in the amplicon.
-
-### Customized variant calling analysis pipeline
-The variant calling for each UMI group works in parallelism. One can modify the ***variants_calling.py*** file to implement customized data analysis pipeline. By default, VAULT applies bcftools for SNV and InDel calling, and Sniffles for SV calling. To change the variant calling pipeline, user can modify the ***cmd*** variable in ***snv_calling*** and ***sv_calling*** as you want. The ***cmd*** is in bash command format. VAULT provides "***save***(save_path), ***thread***, ***ax***(alignment mode of minimap2), ***refer***(reference sequence), ***fastq***(input fastq of UMI group), ***name***(the prefix of file)" for those bash commands.
-
-### --group_filter
-The UMI group filter will eliminate problematic UMI groups by surveying the read consistency within every UMI group. A UMI group is defined as a bin of reads with the same UMI. In theory, reads within the UMI group represent the same original molecule, thus exist the same sequence. However, the sequencing errors in UMI region will lead to a wrong separation of reads, which result in some UMI groups with reads from different molecules. A feature of such groups is, after SNV calling, they existed SNVs with various allelic frequencies. The UMI group filter analyzed the allelic frequencies of SNVs detected in every UMI group, and filter UMI groups based on variant read number, SNV number, and SNV allelic frequency. The filter will remove potentially problematic UMI groups to improve the confidence of final results, while sacrifice the number of usable UMI groups. Besides, there is no guarantee that all problematic UMI groups will be removed. Our in-house test showed that the UMI group filter will remove 10% to 40% UMI groups for different data sets. The repeatability of results was improved in random read sampling experiments with ***--group_filter***.
-
-### Generate a summary of the analysis
-After a full main run, VAULT automatically runs `vault summarize` and prints the
-summary to the screen. You can also run the summary step manually later. Please
-use the same FASTQ, reference, result folder, and `--unmapped_reads` setting as
-the previous VAULT analysis. You can find your previous VAULT command in
-`./example/result/date_time_vault.log`.
-
-```
-python ./vault summarize \
-        -q ./example/nanopore_reads.fastq.gz \
-        -s ./example/result \
-        -r ./example/reference.fa \
-        --unmapped_reads \
-        -T 0.01
-```
-
-Output:
-```
-raw_read_number is: 252
-used_read_number is: 246
-reads_with_umi is: 246
-detected_molecule_number is: 24          # detected UMI groups(molecule)
-detected_passed_molecule_number is: 21   # filtered-passed UMI groups(molecule)
-refer_seq_length is: 7077
-covered_region_of_molecule(avg,median,min,max) is: 5784.67,6858,1582,7077   # length of regions with >=3 depth in each UMI group
-p95_coverage_molecule is: 12             # UMI groups(molecule) with more than 95% of regions covered by >=3 depth
-molecule_with_snv is: 16
-total_snv_number is: 63
-unique_snv_number is: 14
-normalized_snv_number_per_SNVContainingMolecule(avg,median,min,max) is: 4.00683,4.04804,1.00493,9.00194
-total_somatic_snv_number is: 0           # somatic SNV is defined as SNVs with VAF < $threshold (defined by -T)
-unique_somatic_snv_number is: 0
-somatic_snv_load_per_Mbp is: 0
-molecule_with_sv is: 16/76.19%
-total_sv_number is: 32
-unique_sv_number is: 13
-molecule_with_deletion is: 15/71.43%     # Below shows only deletion, insertion, inversion and duplication. For more information of SVs, please check ./example/result/snv/summary/all_sv.1count.2pos.3type.4length.txt
-total_deletion is: 30
-molecule_with_insertion is: 1/4.76%
-total_insertion is: 2
-molecule_with_inversion is: 0/0.00%
-total_inversion is: 0
-molecule_with_duplication is: 0/0.00%
-total_duplication is: 0
-```
+[Long-read Individual-molecule Sequencing Reveals CRISPR-induced Genetic Heterogeneity in Human ESCs](https://doi.org/10.1186/s13059-020-02143-8).
+See [LICENSE](LICENSE) for terms of use.

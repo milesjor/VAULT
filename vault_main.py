@@ -3,8 +3,12 @@
 # Email: bicwei@gmail.com
 
 import argparse
+import hashlib
+from pathlib import Path
+import tempfile
+import json
 import subprocess
-import threading
+from concurrent.futures import ThreadPoolExecutor
 import os
 import multiprocessing
 import re
@@ -15,7 +19,7 @@ import shutil
 import arguments
 import time
 from datetime import datetime
-from tools import extract_mapped_reads, filter_sv, umi_group_filter, call_consensus, change_VCF_pos, draw_circos
+from tools import extract_mapped_reads, umi_group_filter, call_consensus, change_VCF_pos, draw_circos
 from tools import read_length_filter
 from tools import cutadapt27, sniffles1
 from variants_calling import snv_calling, sv_calling
@@ -159,7 +163,7 @@ def filter_fastq_by_length_gz(fastq_in, min_len, max_len, save_path, base_name):
     else:
         fin = open(fastq_in, 'r')
 
-    with fin, gzip.open(out_path, 'wt') as fout:
+    with fin, gzip.open(out_path, 'xt') as fout:
         while True:
             header = fin.readline()
             if not header:
@@ -167,8 +171,9 @@ def filter_fastq_by_length_gz(fastq_in, min_len, max_len, save_path, base_name):
             seq = fin.readline()
             plus = fin.readline()
             qual = fin.readline()
-            if not qual:
-                break
+            if (not re.match(r'^@\S',header) or not plus.startswith('+') or not seq.strip()
+                    or len(seq.rstrip('\r\n')) != len(qual.rstrip('\r\n'))):
+                raise ValueError(f'Invalid FASTQ record in {fastq_in}: {header[:80]!r}')
 
             L = len(seq.strip())
             if (min_len == 0 or L >= min_len) and (max_len == 0 or L <= max_len):
@@ -189,6 +194,8 @@ def analyze_umi(args):
     # split UMI adapter into left flank, UMI, right flank
     args.umi_adapter = args.umi_adapter.upper()
     n_index = find_all_index(args.umi_adapter)
+    if not n_index or n_index[0] == 0 or n_index[-1] == len(args.umi_adapter)-1:
+        raise ValueError('The UMI adapter needs an N mask with a flank on each side')
     left_flank = args.umi_adapter[0:n_index[0]]
     right_flank = args.umi_adapter[n_index[-1] + 1:]
     umi = args.umi_adapter[n_index[0]:n_index[-1] + 1]
@@ -199,253 +206,22 @@ def analyze_umi(args):
     if not os.path.isdir(args.save_path):
         os.mkdir(args.save_path)
 
-    def run_bash_cmd(name, fastq, thread, end):
-        cmd = """bash {path}/check_umi.sh -n {name} -l {left_flank} -u {umi} -r {right_flank} \
-                 -q {fastq} -s {save} -e {error} -t {thread} -{end}""".format(
-            path=sys.path[0],
-            name=name,
-            left_flank=left_flank,
-            umi=umi,
-            right_flank=right_flank,
-            fastq=fastq,
-            save=args.save_path,
-            error=args.error,
-            thread=thread,
-            end=end
-        )
-        # only stderr is printed to screen by the shell script itself
-        subprocess.run(cmd, shell=True, check=True, stdout=subprocess.PIPE)
-
-    umi_threads = []
-    if args.pe_fastq is None:
-        thread = int(args.thread) // 2
-        umi_threads.extend([
-            threading.Thread(
-                target=run_bash_cmd,
-                args=("umi_analysis", args.fastq, thread, str(5))
-            ),
-            threading.Thread(
-                target=run_bash_cmd,
-                args=("umi_analysis", args.fastq, thread, str(3))
-            ),
-        ])
-    else:
-        thread = int(args.thread) // 4
-        for name, fastq, end in [
-            ("umi_analysis", args.fastq, str(5)),
-            ("umi_analysis", args.fastq, str(3)),
-            ("umi_analysis2", args.pe_fastq, str(5)),
-            ("umi_analysis2", args.pe_fastq, str(3)),
-        ]:
-            umi_threads.append(
-                threading.Thread(
-                    target=run_bash_cmd,
-                    args=(name, fastq, thread, end)
-                )
-            )
-
-    for t in umi_threads:
-        t.start()
-
-    for t in umi_threads:
-        t.join()
-
-
-def group_read_name(seq, sav, count, name_lst):
-    outfile = sav + '/reads_with_same_UMIs/' + count + '_' + seq + '.lst'
-    with open(outfile, 'w') as of:
-        for name in name_lst:
-            of.writelines([name, "\n"])
-
-
-def _group_read_name_from_task(task):
-    seq, sav, count, name_lst, label = task
-    group_read_name(seq, sav, count, name_lst)
-    return label
-
-
-def _use_class_5end_from_task(task):
-    (
-        umi,
-        save_path,
-        umi_fastq,
-        count,
-        umi_regex,
-        threshold,
-        refer,
-        bash_thread,
-        align_mode,
-        umi_fastq_pe,
-        label,
-    ) = task
-    use_class_5end(
-        umi,
-        save_path,
-        umi_fastq,
-        count,
-        umi_regex,
-        threshold,
-        refer,
-        bash_thread,
-        align_mode,
-        umi_fastq_pe,
-    )
-    return label
-
-
-def _use_class_3end_from_task(task):
-    (
-        umi,
-        save_path,
-        umi_fastq,
-        count,
-        umi_regex,
-        threshold,
-        refer,
-        bash_thread,
-        align_mode,
-        umi_fastq_pe,
-        name_lst3,
-        label,
-    ) = task
-    use_class_3end(
-        umi,
-        save_path,
-        umi_fastq,
-        count,
-        umi_regex,
-        threshold,
-        refer,
-        bash_thread,
-        align_mode,
-        umi_fastq_pe,
-        name_lst3,
-    )
-    return label
-
-
-def _run_limited_process_tasks(task_iterable, worker_func, max_workers, task_name):
-    """
-    Run process-pool tasks with a bounded submission window.
-
-    At most max_workers tasks are submitted at one time. When one task
-    finishes, the next task is submitted.
-    """
-    worker_count = max(1, int(max_workers))
-    task_iter = iter(task_iterable)
-    completed = 0
-    submitted = 0
-    pending = []
-
-    logging.info(
-        "%s    Run %s with up to %d worker process(es).",
-        datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        task_name,
-        worker_count,
-    )
-
-    def submit_next(executor):
-        nonlocal submitted
-        try:
-            task = next(task_iter)
-        except StopIteration:
-            return False
-        label = task[-1]
-        result = executor.apply_async(worker_func, args=(task,))
-        pending.append((result, label))
-        submitted += 1
-        return True
-
-    pool = multiprocessing.Pool(worker_count)
-    try:
-        for _ in range(worker_count):
-            if not submit_next(pool):
-                break
-
-        if not pending:
-            logging.info("No tasks found for %s", task_name)
-            pool.close()
-            pool.join()
-            return
-
-        while pending:
-            progressed = False
-            for result, label in list(pending):
-                if not result.ready():
-                    continue
-                pending.remove((result, label))
-                try:
-                    result.get()
-                except Exception:
-                    logging.exception(
-                        "%s failed for task: %s after %d completed task(s).",
-                        task_name,
-                        label,
-                        completed,
-                    )
-                    raise
-
-                completed += 1
-                submit_next(pool)
-                progressed = True
-
-            if not progressed:
-                time.sleep(0.1)
-
-        pool.close()
-        pool.join()
-    except Exception:
-        pool.terminate()
-        pool.join()
-        raise
-
-
-def extract_name_lst(args):
-    """
-    Split the large "UMI -> read names" list into multiple .lst files
-    under:
-      save_path/umi_analysis/5end_UMIs/reads_with_same_UMIs/
-      save_path/umi_analysis/3end_UMIs/reads_with_same_UMIs/
-    using a bounded process pool.
-    """
-    end5 = args.save_path + '/umi_analysis/5end_UMIs'
-    end3 = args.save_path + '/umi_analysis/3end_UMIs'
-    if not os.path.isdir(end5 + '/reads_with_same_UMIs'):
-        os.mkdir(end5 + '/reads_with_same_UMIs')
-    if not os.path.isdir(end3 + '/reads_with_same_UMIs'):
-        os.mkdir(end3 + '/reads_with_same_UMIs')
-
-    if args.pe_fastq is None:
-        file5 = end5 + '/umi_analysis.07.1read_count.2umi.3read_name.lst'
-    else:
-        file5 = args.save_path + '/umi_analysis/5end_UMIs/umi_analysis.07.1read_count.2umi.3read_name.pe.lst'
-
-    file3 = end3 + '/umi_analysis.07.1read_count.2umi.3read_name.lst'
-
-    def iter_read_name_tasks():
-        with open(file5, "r") as infile5:
-            for record in infile5:
-                record_splt = record.strip().split(' ')
-                count5 = record_splt[0]
-                umi = record_splt[1]
-                read_name_lst = record_splt[2:]
-                yield (umi, end5, count5, read_name_lst, count5 + "_" + umi)
-
-        if args.pe_fastq is None:
-            with open(file3, "r") as infile3:
-                for record in infile3:
-                    record_splt = record.strip().split(' ')
-                    count3 = record_splt[0]
-                    umi = record_splt[1]
-                    read_name_lst = record_splt[2:]
-                    yield (umi, end3, count3, read_name_lst, count3 + "_" + umi)
-
-    _run_limited_process_tasks(
-        iter_read_name_tasks(),
-        _group_read_name_from_task,
-        args.thread,
-        "read-name-list writing",
-    )
+    inputs = [('umi_analysis', args.fastq)]
+    if args.pe_fastq:
+        inputs.append(('umi_analysis2', args.pe_fastq))
+    jobs = [(name, fastq, end) for name, fastq in inputs for end in ('5','3')]
+    workers = min(len(jobs), int(args.thread))
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'check_umi.sh')
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending = []
+        for name, fastq, end in jobs:
+            cmd = ['bash', script, '-n', name, '-l', left_flank, '-u', umi, '-r', right_flank,
+                   '-q', fastq, '-s', args.save_path, '-e', str(args.error),
+                   '-t', str(max(1, int(args.thread)//workers)), '-'+end]
+            logging.info("%s", shlex.join(cmd))
+            pending.append(pool.submit(subprocess.run, cmd, check=True, stdout=subprocess.PIPE))
+        for job in pending:
+            job.result()
 
 
 def extract_umi_reads(args):
@@ -483,20 +259,25 @@ def extract_umi_reads(args):
 
     names5 = collect_headers(five_fa, five_name_file)
     names3 = collect_headers(three_fa, three_name_file)
+    if args.pe_fastq:
+        for end in ('5','3'):
+            mate = os.path.join(path, 'umi_analysis2', end+'end_UMIs', 'umi_analysis2.05.adapter_with_right_flank.fasta')
+            names5.extend(collect_headers(mate, os.path.join(path,'umi_analysis2',end+'.read.with.umi.name.lst')))
 
     all_names = sorted(set(names5) | set(names3))
+    if not all_names:
+        raise ValueError('No adapter-matched reads at either end')
     with open(both_name_file, 'w') as fh:
         for rid in all_names:
             fh.write(rid + "\n")
 
     cmd = (
-        "seqtk subseq "
+        "set -C\nseqtk subseq "
         f"{shlex.quote(args.fastq)} {shlex.quote(both_name_file)} "
         f"| gzip -c > {shlex.quote(outfastq)}"
     )
     subprocess.run(
-        cmd,
-        shell=True,
+        ['bash', '-o', 'pipefail', '-c', cmd],
         check=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT
@@ -505,13 +286,12 @@ def extract_umi_reads(args):
     if args.pe_fastq is not None:
         outfastq_pe = args.save_path + '/' + base_name + '_umi.pe.fastq.gz'
         cmd_pe = (
-            "seqtk subseq "
+            "set -C\nseqtk subseq "
             f"{shlex.quote(args.pe_fastq)} {shlex.quote(both_name_file)} "
             f"| gzip -c > {shlex.quote(outfastq_pe)}"
         )
         subprocess.run(
-            cmd_pe,
-            shell=True,
+            ['bash', '-o', 'pipefail', '-c', cmd_pe],
             check=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT
@@ -522,328 +302,49 @@ def extract_umi_reads(args):
     return outfastq, outfastq_pe
 
 
-def lst2fastq(args, umi_n5):
-    """
-    Step1: combine read-name lists by UMI, and generate per-UMI FASTQ files
-           under grouped_reads/perfect_umi/*.fastq.gz.
-    Variant calling itself is handled later in ProcessUmi.run_variant_on_grouped_fastq().
-    """
-    umi_regex5 = '^' + umi_n5 + '$'
-    umi_regex5 = re.sub('N', '[ATGC]', umi_regex5)
-    umi_regex5 = re.sub('B', '[GTC]', umi_regex5)
-    umi_regex5 = re.sub('D', '[GAT]', umi_regex5)
-    umi_regex5 = re.sub('H', '[ATC]', umi_regex5)
-    umi_regex5 = re.sub('K', '[GT]', umi_regex5)
-    umi_regex5 = re.sub('M', '[AC]', umi_regex5)
-    umi_regex5 = re.sub('R', '[AG]', umi_regex5)
-    umi_regex5 = re.sub('S', '[GC]', umi_regex5)
-    umi_regex5 = re.sub('V', '[AGC]', umi_regex5)
-    umi_regex5 = re.sub('W', '[AT]', umi_regex5)
-    umi_regex5 = re.sub('Y', '[CT]', umi_regex5)
-
-    complement_dict = {'A': 'T', 'C': 'G', 'G': 'C', 'T': 'A'}
-    umi_n3 = "".join(complement_dict.get(base, base) for base in reversed(umi_n5))
-    umi_regex3 = '^' + umi_n3 + '$'
-
-    umi_regex3 = re.sub('N', '[ATGC]', umi_regex3)
-    umi_regex3 = re.sub('B', '[CAG]', umi_regex3)
-    umi_regex3 = re.sub('D', '[CTA]', umi_regex3)
-    umi_regex3 = re.sub('H', '[TAG]', umi_regex3)
-    umi_regex3 = re.sub('K', '[CA]', umi_regex3)
-    umi_regex3 = re.sub('M', '[TG]', umi_regex3)
-    umi_regex3 = re.sub('R', '[TC]', umi_regex3)
-    umi_regex3 = re.sub('S', '[CG]', umi_regex3)
-    umi_regex3 = re.sub('V', '[TCG]', umi_regex3)
-    umi_regex3 = re.sub('W', '[TA]', umi_regex3)
-    umi_regex3 = re.sub('Y', '[GA]', umi_regex3)
-
-    if args.pe_fastq is None:
-        file5 = args.save_path + '/umi_analysis/5end_UMIs/umi_analysis.07.1read_count.2umi.3read_name.lst'
-
-    else:
-        file5 = args.save_path + '/umi_analysis/5end_UMIs/umi_analysis.07.1read_count.2umi.3read_name.pe.lst'
-
-    os.makedirs(os.path.join(args.save_path, 'grouped_reads'), exist_ok=True)
-    os.makedirs(os.path.join(args.save_path, 'grouped_reads', 'perfect_umi'), exist_ok=True)
-    os.makedirs(
-        os.path.join(args.save_path, 'grouped_reads', 'perfect_umi_unanalyzed'),
-        exist_ok=True,
-    )
-
-    # per_umi_process is only needed for downstream per-UMI variant calling/aggregation.
-    # In grouping-only mode we skip creating it to keep the result folder clean.
-    if not _is_group_only(args):
-        os.makedirs(os.path.join(args.save_path, 'per_umi_process', 'perfect_umi'), exist_ok=True)
-
-    umi_fastq, umi_fastq_pe = extract_umi_reads(args)
-
-    logging.info("%s    Start generating per-UMI FASTQ files (5'+3' and 5'-only groups) ..."
-                 % datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-
-    def iter_5end_fastq_tasks():
-        with open(file5, "r") as infile5:
-            for seq in infile5:
-                seq_splt = seq.strip().split(' ')
-                count5 = seq_splt[0]
-                umi = seq_splt[1]
-                yield (
-                    umi,
-                    args.save_path,
-                    umi_fastq,
-                    count5,
-                    umi_regex5,
-                    args.threshold,
-                    args.refer,
-                    args.bash_thread,
-                    args.align_mode,
-                    umi_fastq_pe,
-                    count5 + "_" + umi,
-                )
-
-    _run_limited_process_tasks(
-        iter_5end_fastq_tasks(),
-        _use_class_5end_from_task,
-        args.thread,
-        "5end per-UMI FASTQ generation",
-    )
-    logging.info("%s    5'+3' and 5' end per-UMI FASTQ generation finished"
-                 % datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-
-    # multiprocessing: generate per-UMI FASTQ for remaining 3' only UMIs
-    if args.pe_fastq is None:
-        logging.info("%s    Start generating per-UMI FASTQ files for remaining 3' UMIs ..."
-                     % datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-        def iter_3end_fastq_tasks():
-            end3_dir = args.save_path + '/umi_analysis/3end_UMIs/reads_with_same_UMIs/'
-            for file in os.listdir(end3_dir):
-                if file.endswith('.lst'):
-                    name_lst3 = end3_dir + file
-                    umi3 = re.split('[_.]', file)[1]
-                    count3 = re.split('[_.]', file)[0]
-                    yield (
-                        umi3,
-                        args.save_path,
-                        umi_fastq,
-                        count3,
-                        umi_regex3,
-                        args.threshold,
-                        args.refer,
-                        args.bash_thread,
-                        args.align_mode,
-                        umi_fastq_pe,
-                        name_lst3,
-                        count3 + "_" + umi3,
-                    )
-
-        _run_limited_process_tasks(
-            iter_3end_fastq_tasks(),
-            _use_class_3end_from_task,
-            args.thread,
-            "3end per-UMI FASTQ generation",
-        )
-        logging.info("%s    Remaining 3' end per-UMI FASTQ generation finished"
-                     % datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+def _sha(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            h.update(block)
+    return h.hexdigest()
 
 
-def use_class_5end(a, b, c, d, e, f, g, h, i, j=''):
-    process_5end = ProcessUmi(a, b, c, d, e, f, g, h, i, j)
-    process_5end.process_5()
+def _variant_outputs(folder, base, mode):
+    import pysam
+    bam = folder / (base + '.sv.sorted.bam')
+    with pysam.AlignmentFile(str(bam), 'rb', require_index=True) as reader:
+        reader.check_truncation()
+    depth = folder / (base + '.coverage.txt')
+    summary = folder / (base + '.coverage.3plus.txt')
+    with depth.open() as f:
+        covered = sum(int(line.split()[2]) >= 3 for line in f)
+    if summary.read_text().split() != [base, str(covered)]:
+        raise ValueError('Invalid depth summary for ' + base)
+    files = [bam, Path(str(bam)+'.bai'), depth, summary]
+    for kind in (['snv'] if mode == 'sr' else ['snv','sv']):
+        vcf = folder / 'vcf' / (base+'.'+kind+'.vcf')
+        with vcf.open() as f:
+            header = next((line for line in f if not line.startswith('##')), '')
+            if not header.startswith('#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO'):
+                raise ValueError('Missing VCF header: '+str(vcf))
+            if any(len(line.rstrip('\n').split('\t')) < 8 for line in f):
+                raise ValueError('Malformed VCF: '+str(vcf))
+        files.append(vcf)
+    return {str(p.relative_to(folder)): _sha(p) for p in files}
 
 
-def use_class_3end(a, b, c, d, e, f, g, h, i, j='', k=''):
-    process_3end = ProcessUmi(a, b, c, d, e, f, g, h, i, j, k)
-    process_3end.process_3()
+def _finished(folder, base, mode, inputs):
+    try:
+        record = json.loads((folder/'.complete.json').read_text())
+        return (isinstance(record, dict) and record.get('inputs') == inputs and
+                record.get('outputs') == _variant_outputs(folder, base, mode))
+    except (OSError, ValueError, IndexError):
+        return False
 
 
 class ProcessUmi:
-    """
-    Class that handles per-UMI grouping logic and (optionally) per-UMI variant calling.
-
-    In the main VAULT run, this class is used in two phases:
-
-      1) write_per_umi_fastq / process_5 / process_3:
-         generate per-UMI FASTQ files in grouped_reads/perfect_umi
-
-      2) run_variant_on_grouped_fastq (static):
-         run snv_calling / sv_calling on all grouped FASTQ files in parallel
-    """
-    umi = ''
-    save = ''
-    fastq = ''
-    count = ''
-    umi_regex = ''
-    threshold = ''
-    refer = ''
-    bash = ''
-
-    def __init__(self, umi, save, fastq, count, umi_regex, threshold, refer, bash, ax, read2='', name_lst3=''):
-        self.umi = umi
-        self.save = save
-        self.fastq = fastq
-        self.count = count
-        self.umi_regex = umi_regex
-        self.threshold = threshold
-        self.refer = refer
-        self.bash = bash
-        self.ax = ax
-        self.read2 = read2
-        self.name_lst3 = name_lst3
-
-    def get_3umi_file_name(self):
-        umi5 = self.umi
-        name_lst5 = self.save + '/umi_analysis/5end_UMIs/reads_with_same_UMIs/' + self.count + '_' + umi5 + '.lst'
-        complement_dict = {'A': 'T', 'C': 'G', 'G': 'C', 'T': 'A'}
-        umi3 = "".join(complement_dict.get(base, base) for base in reversed(umi5))
-        name_lst3 = self.save + '/umi_analysis/3end_UMIs/reads_with_same_UMIs/*' + '_' + umi3 + '.lst'
-        return [name_lst5, name_lst3, umi3]
-
-    def combine_2_lst(self, name_lst5, name_lst3, umi5, umi3, folder):
-        """
-        Combine 5' and 3' read-name list files for a paired UMI, write to grouped_reads/<folder>,
-        and rename to use the total read count as prefix.
-        """
-        name_lst3 = glob.glob(str(name_lst3))[0]
-
-        name_lst = self.save + '/grouped_reads/' + folder + '/' + umi5 + '_' + umi3 + '.lst'
-
-        cmd = 'cat ' + name_lst5 + ' ' + name_lst3 + ' | sort | uniq > ' + name_lst
-        subprocess.run(cmd, shell=True, check=True, stdout=subprocess.PIPE)
-
-        read_count = sum(1 for line in open(name_lst, 'r'))
-
-        name_count = self.save + '/grouped_reads/' + folder + '/' + str(
-            read_count) + '_' + umi5 + '_' + umi3 + '.lst'
-
-        os.rename(name_lst, name_count)
-        os.remove(name_lst5)
-        os.remove(name_lst3)
-        return [read_count, name_count]
-
-    def keep_unanalyzed_lst(self, name_lst):
-        """
-        Keep read-name lists that did not pass the analysis threshold outside
-        grouped_reads/perfect_umi, so that perfect_umi contains FASTQ files only.
-        """
-        if not name_lst or not os.path.exists(name_lst):
-            return None
-
-        out_dir = os.path.join(
-            self.save,
-            "grouped_reads",
-            "perfect_umi_unanalyzed",
-        )
-        os.makedirs(out_dir, exist_ok=True)
-
-        out_path = os.path.join(out_dir, os.path.basename(name_lst))
-        if os.path.abspath(name_lst) != os.path.abspath(out_path):
-            if os.path.exists(out_path):
-                os.remove(out_path)
-            os.rename(name_lst, out_path)
-
-        return out_path
-
-    def write_per_umi_fastq(self, read_count, umi_name, name_lst, end="_"):
-        """
-        Step1: given a read-name list and UMI name, generate per-UMI FASTQ (and optional read2).
-        The files are written to:
-          save/grouped_reads/perfect_umi/
-        with names:
-          <read_count><end><umi_name>.fastq.gz
-          <read_count><end><umi_name>.read2.fastq.gz  (if read2 is available)
-        """
-        base = f"{read_count}{end}{umi_name}"
-
-        # read1
-        fastq1 = os.path.join(self.save, "grouped_reads", "perfect_umi", base + ".fastq.gz")
-        cmd1 = (
-            "seqtk subseq "
-            f"{shlex.quote(self.fastq)} {shlex.quote(name_lst)} "
-            f"| gzip -c > {shlex.quote(fastq1)}"
-        )
-        a1 = subprocess.run(
-            cmd1,
-            shell=True,
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        if a1.stdout:
-            logging.info("stdout from %s:\n%s", umi_name, a1.stdout.decode("utf-8"))
-        if a1.stderr:
-            logging.info("stderr from %s:\n%s", umi_name, a1.stderr.decode("utf-8"))
-
-        fastq2 = None
-        if self.read2:
-            fastq2 = os.path.join(self.save, "grouped_reads", "perfect_umi", base + ".read2.fastq.gz")
-            cmd2 = (
-                "seqtk subseq "
-                f"{shlex.quote(self.read2)} {shlex.quote(name_lst)} "
-                f"| gzip -c > {shlex.quote(fastq2)}"
-            )
-            a2 = subprocess.run(
-                cmd2,
-                shell=True,
-                check=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            if a2.stdout:
-                logging.info("stdout(read2) from %s:\n%s", umi_name, a2.stdout.decode("utf-8"))
-            if a2.stderr:
-                logging.info("stderr(read2) from %s:\n%s", umi_name, a2.stderr.decode("utf-8"))
-
-        os.remove(name_lst)
-
-        return fastq1, fastq2, base
-
-    def process_5(self):
-        """
-        Handle one 5'-UMI entry: try to find its matching 3'-UMI, merge read lists if possible,
-        and generate per-UMI FASTQ files for:
-          - 5'+3' UMI pairs
-          - 5'-only UMI groups (if no unique 3'-UMI match)
-        """
-        result = self.get_3umi_file_name()
-        name_lst5 = result[0]
-        name_lst3 = result[1]
-        umi5 = self.umi
-        umi3 = result[2]
-
-        if re.match(str(self.umi_regex), str(umi5)):
-            folder = 'perfect_umi'
-            if len(glob.glob(str(name_lst3))) == 1:
-                result = self.combine_2_lst(name_lst5, name_lst3, umi5, umi3, folder)
-                read_count = result[0]
-                name_lst = result[1]
-                if int(read_count) >= int(self.threshold):
-                    umi_name = umi5 + '_' + umi3
-                    self.write_per_umi_fastq(read_count, umi_name, name_lst, end="_")
-                else:
-                    self.keep_unanalyzed_lst(name_lst)
-
-            elif len(glob.glob(str(name_lst3))) > 1:
-                logging.info("\n!!!!!! multiple match for read_name.lst file: %s!!!!!!\n", name_lst3)
-                if int(self.count) >= int(self.threshold):
-                    self.write_per_umi_fastq(self.count, self.umi, name_lst5, end="_5end_")
-                else:
-                    self.keep_unanalyzed_lst(name_lst5)
-
-            else:
-                if int(self.count) >= int(self.threshold):
-                    self.write_per_umi_fastq(self.count, self.umi, name_lst5, end="_5end_")
-                else:
-                    self.keep_unanalyzed_lst(name_lst5)
-
-    def process_3(self):
-        """
-        Handle one 3'-UMI entry that has not been paired with any 5'-UMI (3'-only UMI groups).
-        """
-        read_count = sum(1 for line in open(self.name_lst3, 'r'))
-        if re.match(str(self.umi_regex), str(self.umi)):
-            if read_count >= self.threshold:
-                self.write_per_umi_fastq(read_count, self.umi, self.name_lst3, end="_3end_")
-            else:
-                self.keep_unanalyzed_lst(self.name_lst3)
+    """Run variant calling on FASTQ groups produced by the dispatcher."""
 
     # ========= Step2: per-UMI variant calling (parallel) =========
     @staticmethod
@@ -866,7 +367,7 @@ class ProcessUmi:
         vcf_dir = os.path.join(save_path, "vcf")
         os.makedirs(vcf_dir, exist_ok=True)
 
-        fastq_file = fastq1 if not fastq2 else f"{fastq1} {fastq2}"
+        fastq_file = (fastq1, fastq2) if fastq2 else fastq1
 
         snv_calling(save_path, bash_thread, align_mode, refer, fastq_file, base)
         if align_mode != "sr":
@@ -890,8 +391,23 @@ class ProcessUmi:
         finish, instead of queuing every task with apply_async() and checking
         errors only after all workers have joined.
         """
-        ProcessUmi._variant_worker(*task)
-        return task[6]
+        dest, base, mode, inputs = Path(task[0]), task[6], task[2], task[-1]
+        # Never accept stale files after a failed command. Publish the marker last.
+        stage = Path(tempfile.mkdtemp(prefix=base+'.', dir=dest.parent.parent))
+        ProcessUmi._variant_worker(str(stage), *task[1:-1])
+        outputs = _variant_outputs(stage, base, mode)
+        (dest/'vcf').mkdir(exist_ok=True, parents=True)
+        marker = dest/'.complete.json'
+        marker.write_text('{}')
+        for path in list(stage.glob('*')) + list((stage/'vcf').glob('*')):
+            if path.is_file():
+                path.replace(dest / path.relative_to(stage))
+        (stage/'vcf').rmdir()
+        record = stage/'complete.json'
+        record.write_text(json.dumps(dict(inputs=inputs, outputs=outputs), sort_keys=True))
+        record.replace(marker)
+        stage.rmdir()
+        return base
 
     @staticmethod
     def run_variant_on_grouped_fastq(args):
@@ -908,9 +424,18 @@ class ProcessUmi:
         This function uses multiprocessing.Pool with args.thread workers.
         """
         root = os.path.join(args.save_path, "grouped_reads", "perfect_umi")
-        if not os.path.isdir(root):
-            logging.error("Grouped FASTQ folder not found: %s", root)
-            return
+        files = set(os.listdir(root))
+        bases = {n[:-9] for n in files if n.endswith('.fastq.gz') and not n.endswith('.read2.fastq.gz')}
+        mates = {n[:-15] for n in files if n.endswith('.read2.fastq.gz')}
+        if not bases or (mates and mates != bases) or (getattr(args,'pe_fastq',None) and mates != bases):
+            raise ValueError('Missing or unpaired UMI inputs: '+root)
+        for name in ('grouping.json', 'panel_grouping.json'):
+            manifest = os.path.join(args.save_path, 'grouped_reads', name)
+            if os.path.exists(manifest):
+                with open(manifest) as fh:
+                    info = json.load(fh)
+                    if not info.get('complete') or info.get('groups', len(bases)) != len(bases):
+                        raise ValueError('Incomplete UMI grouping: '+manifest)
 
         if args.align_mode != "sr" and not getattr(args, "sniffles_bin", None):
             try:
@@ -928,8 +453,17 @@ class ProcessUmi:
         perumi_root = os.path.join(args.save_path, "per_umi_process", "perfect_umi")
         os.makedirs(perumi_root, exist_ok=True)
 
+        existing = {entry.name for entry in os.scandir(perumi_root) if entry.is_dir()}
+        if existing - bases:
+            raise ValueError('Unexpected output groups; use a fresh directory')
+        tools = ['minimap2','samtools','bcftools']
+        if args.align_mode != 'sr':
+            tools.append(args.sniffles_bin)
+        config = dict(schema=1, reference=_sha(args.refer), mode=args.align_mode,
+                      caller=sv_caller, support=sniffles_min_support,
+                      tools={str(t):_sha(shutil.which(t) or t) for t in tools})
         tasks = []
-        for fname in sorted(os.listdir(root)):
+        for fname in sorted(files):
             if not fname.endswith(".fastq.gz"):
                 continue
             if fname.endswith(".read2.fastq.gz"):
@@ -942,11 +476,9 @@ class ProcessUmi:
             fastq2 = fastq2_path if os.path.exists(fastq2_path) else None
 
             save_path = os.path.join(perumi_root, base)
-            vcf_dir = os.path.join(save_path, "vcf")
-            snv_vcf = os.path.join(vcf_dir, f"{base}.snv.vcf")
-
-            if os.path.exists(snv_vcf):
-                logging.info("Skip per-UMI variant calling for %s (VCF already exists)", base)
+            inputs = dict(config, r1=_sha(fastq1), r2=_sha(fastq2) if fastq2 else None)
+            if _finished(Path(save_path), base, args.align_mode, inputs):
+                logging.info("Verified complete group %s", base)
                 continue
 
             tasks.append((
@@ -960,12 +492,18 @@ class ProcessUmi:
                 sv_caller,
                 getattr(args, "sniffles_bin", None),
                 sniffles_min_support,
+                inputs,
             ))
 
         if not tasks:
-            logging.info("No UMI groups found for variant calling under %s", root)
+            logging.info("All UMI groups verified under %s", root)
             return
 
+        qc = Path(perumi_root).parent/'group_qc.json'
+        if qc.exists():
+            prior = json.loads(qc.read_text())
+            prior['complete'] = False
+            qc.write_text(json.dumps(prior))
         logging.info("%s    Start per-UMI variant calling on %d grouped FASTQ files ..."
                      % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), len(tasks)))
 
@@ -1017,67 +555,19 @@ def final_clean_up(args):
     logging.info("%s    Start aggregating per-UMI VCFs and applying final filters ..."
                  % datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
 
-    # process SNV and Indel VCF
-    snv_regex = args.save_path + '/per_umi_process/perfect_umi/*/vcf/*snv.vcf'
-    all_snv = args.save_path + '/per_umi_process/all_snv_from_perfect_umi.vcf'
-    pass_snv = args.save_path + '/per_umi_process/pass_snv_from_perfect_umi.vcf'
-
-    all_snv_pcent = args.save_path + '/per_umi_process/all_snv_from_perfect_umi.pcent.vcf'
-    all_snv_pcent_flt = args.save_path + '/per_umi_process/all_snv_from_perfect_umi.pcent.flt.vcf'
-
-    find_vcf_files(snv_regex, all_snv)
-
-    save_dir = args.save_path + '/per_umi_process'
-    umi_group_filter.add_pcent(save_dir, all_snv_pcent)
-
-    if args.group_filter is True:
-        awk_filter = "awk '{if($3>0.35 && $3<0.65)print}' | awk '{if($7 < 0.4) print}'"
-        cmd = """cat {save_dir}/umi_group.flt.summary.txt | {filter} > {save_dir}/wrong.group.summary.txt
-                 cat {save_dir}/wrong.group.summary.txt | cut -f1 | sort -k1 > {save_dir}/wrong.group.lst
-                 ls {save_dir}/perfect_umi | sort | uniq > {save_dir}/all.group.lst
-                 comm -23 {save_dir}/all.group.lst {save_dir}/wrong.group.lst > {save_dir}/pass.group.lst
-
-                 split -l 50 {save_dir}/pass.group.lst {save_dir}/pattern-file.split.
-                 cat {save_dir}/all_snv_from_perfect_umi.pcent.vcf | grep "^#" > {save_dir}/all_snv_from_perfect_umi.pcent.rem.vcf
-                 for CHUNK in {save_dir}/pattern-file.split.* ; do
-                    cat {save_dir}/all_snv_from_perfect_umi.pcent.vcf | grep -v "^#" | grep -f "$CHUNK" \
-                        >> {save_dir}/all_snv_from_perfect_umi.pcent.rem.vcf
-                 done
-                 rm {save_dir}/pattern-file.split.* {save_dir}/all.group.lst
-
-                 cat {save_dir}/all_snv_from_perfect_umi.pcent.rem.vcf | \
-                    bcftools filter -s LowQual -e 'QUAL<10 || INFO/DP<3 || INFO/IMF<0.5 || INFO/VARP<{alle_freq} || INFO/ALTC<3' \
-                    > {save_dir}/all_snv_from_perfect_umi.pcent.rem.flt.vcf
-
-                 cat {save_dir}/all_snv_from_perfect_umi.pcent.rem.flt.vcf | grep -v LowQual \
-                    > {save_dir}/pass_snv_from_perfect_umi.flt.vcf
-                 find {save_dir}/perfect_umi/ -name "*coverage.3plus.txt" -print0 | xargs -0 cat > {save_dir}/coverage.3plus.txt
-                 """.format(save_dir=save_dir,
-                            alle_freq=args.allele_freq,
-                            filter=awk_filter)
-
-    else:
-        cmd = """cat {all_snv_pcent} | bcftools filter -s LowQual -e 'QUAL<10 || INFO/DP<3 || INFO/IMF<0.5 || \
-                    INFO/VARP<{alle_freq} || INFO/ALTC<3' > {fltvcf}
-                 rm {all_snv_pcent} {save}/per_umi_process/umi_group.flt.summary.txt
-                 cat {fltvcf} | grep -v LowQual > {pass_snv}
-                 find {save}/per_umi_process/perfect_umi/ -name "*coverage.3plus.txt" -print0 | xargs -0 cat > {save}/per_umi_process/coverage.3plus.txt
-                 """.format(all_snv_pcent=all_snv_pcent,
-                            fltvcf=all_snv_pcent_flt,
-                            save=args.save_path,
-                            alle_freq=args.allele_freq,
-                            pass_snv=pass_snv)
-
-    subprocess.run(cmd, shell=True, check=True, stdout=subprocess.PIPE)
-
-    # process SV VCF
-    if args.align_mode != 'sr':
-        sv_regex = args.save_path + '/per_umi_process/perfect_umi/*/vcf/*sv.vcf'
-        all_sv = args.save_path + '/per_umi_process/all_sv_from_perfect_umi.vcf'
-        find_vcf_files(sv_regex, all_sv)
-
-        save_path = args.save_path + '/per_umi_process/'
-        filter_sv.filter_sv(all_sv, save_path, args.sv_freq)
+    root = os.path.join(args.save_path, 'per_umi_process')
+    groups = {e.name for e in os.scandir(os.path.join(root, 'perfect_umi')) if e.is_dir()}
+    for kind in (['snv'] if args.align_mode == 'sr' else ['snv','sv']):
+        for group in groups:
+            expected = os.path.join(root,'perfect_umi',group,'vcf',group+'.'+kind+'.vcf')
+            if not os.path.isfile(expected):
+                raise FileNotFoundError('Incomplete group output: '+expected)
+        pattern = os.path.join(glob.escape(root),'perfect_umi','*','vcf','*.'+kind+'.vcf')
+        if len(glob.glob(pattern)) != len(groups):
+            raise ValueError('Unexpected additional VCFs under '+root)
+        target = os.path.join(root,'all_'+kind+'_from_perfect_umi.vcf')
+        find_vcf_files(pattern,target)
+    umi_group_filter.run_qc(root,args,args.group_filter,args.align_mode != 'sr')
 
     logging.info("%s    Final VCF aggregation and filtering finished"
                  % datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
@@ -1086,9 +576,9 @@ def final_clean_up(args):
 def find_vcf_files(file_regex, allvcf):
     """
     Concatenate per-UMI VCFs that match file_regex into a single VCF (allvcf),
-    with an extra "sample_id" column derived from the directory name.
+    with the VCF ID column set to the group directory name.
     """
-    file_list = glob.glob(str(file_regex))
+    file_list = sorted(glob.glob(str(file_regex)))
     if len(file_list) >= 1:
         with open(allvcf, 'w') as of, open(file_list[0], 'r') as header:
             for line in header:
@@ -1100,54 +590,17 @@ def find_vcf_files(file_regex, allvcf):
                     of.writelines(line)
 
             for vcf in file_list:
-                vcf_file = open(vcf, 'r')
-                sample_id = re.split(r'(perfect_umi/|/vcf)', vcf)[2]
-                for line in vcf_file:
-                    if not line.startswith('#'):
-                        line = re.split(r'\t', line.strip())
-                        of.writelines('\t'.join((line[0], line[1], sample_id, '\t'.join(line[3:]))) + '\n')
+                sample_id = os.path.basename(os.path.dirname(os.path.dirname(vcf)))
+                with open(vcf) as vcf_file:
+                    for line in vcf_file:
+                        if not line.startswith('#'):
+                            fields = line.rstrip('\n').split('\t')
+                            fields[2] = sample_id
+                            of.write('\t'.join(fields) + '\n')
 
     else:
         sys.stderr.write("No VCF file detected! Please check %s\n" % file_regex)
         sys.exit(1)
-
-
-def combine_pe_umi(args):
-    """
-    For PE data, merge 5'-UMI read-name CSVs from read1 and read2 runs into a single
-    umi_analysis.07.1read_count.2umi.3read_name.pe.lst file.
-    """
-    if args.pe_fastq is not None:
-        umi_csv_5end1 = args.save_path + '/umi_analysis/5end_UMIs/umi_analysis.06.1umi.2read_name.csv'
-        umi_csv_5end2 = args.save_path + '/umi_analysis2/5end_UMIs/umi_analysis2.06.1umi.2read_name.csv'
-        name_lst5 = args.save_path + '/umi_analysis/5end_UMIs/umi_analysis.07.1read_count.2umi.3read_name.pe.lst'
-
-        umi_to_reads = {}
-
-        for csv_path in (umi_csv_5end1, umi_csv_5end2):
-            if not os.path.exists(csv_path):
-                continue
-            with open(csv_path, 'r') as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    if '\t' in line:
-                        umi, read_id = line.split('\t', 1)
-                        reads = [read_id]
-                    else:
-                        parts = line.split(',')
-                        umi = parts[0]
-                        reads = parts[1:]
-                    if umi not in umi_to_reads:
-                        umi_to_reads[umi] = set()
-                    umi_to_reads[umi].update(reads)
-
-        with open(name_lst5, 'w') as out:
-            for umi in sorted(umi_to_reads.keys()):
-                reads = sorted(umi_to_reads[umi])
-                count = len(reads)
-                out.write(f"{count} {umi} {' '.join(reads)}\n")
 
 
 def auto_summarize_after_main(args, original_fastq):
@@ -1207,7 +660,9 @@ def check_tools(args, cutadapt_bin, sniffles_bin=None):
         logging.warning('ERROR: "seqtk" is not available.')
         sys.exit(1)
 
-    # Grouping-only ends here.
+    # Optional pre-alignment still needs mapping tools in group-only mode.
+    if args.unmapped_reads and (not shutil.which('minimap2') or not shutil.which('samtools')):
+        raise ValueError('--unmapped_reads requires minimap2 and samtools')
     if _is_group_only(args):
         return
 
@@ -1225,7 +680,7 @@ def check_tools(args, cutadapt_bin, sniffles_bin=None):
         sys.exit(1)
 
     # SV caller is only required for long-read modes
-    if getattr(args, "align_mode", None) in ("map-ont", "map-pb"):
+    if getattr(args, "align_mode", None) in ("map-ont", "map-pb", "lr:hq"):
         if call_consensus.check_tool(sniffles_bin or "sniffles") is not True:
             logging.warning('ERROR: "sniffles" is not available: %s', sniffles_bin)
             sys.exit(1)
@@ -1233,6 +688,28 @@ def check_tools(args, cutadapt_bin, sniffles_bin=None):
 
 def main():
     args = arguments.get_argparse()
+    if any(os.path.lexists(os.path.join(args.save_path, name))
+           for name in ('umi_analysis','umi_analysis2','grouped_reads')):
+        raise ValueError('Use a fresh grouping output path (-s); existing results will not be mixed')
+    if args.group_panel:
+        if not os.path.isdir(args.save_path):
+            os.makedirs(args.save_path, exist_ok=True)
+        ctime = datetime.now().strftime("%Y%m%d_%H.%M.%S")
+        log_file = os.path.join(args.save_path, ctime + '_vault.log')
+        logging.basicConfig(level=logging.DEBUG,
+                            format='%(message)s',
+                            filename=log_file,
+                            filemode='w')
+        logging.getLogger().addHandler(logging.StreamHandler(sys.stdout))
+        logging.info(" ".join(sys.argv))
+        logging.info("VAULT:        %s", getattr(arguments, "vault_version", "unknown"))
+        logging.info("python:       %s (%s)", sys.version.split()[0], sys.executable)
+        logging.info("group panel:  %s", args.group_panel)
+        logging.info("fastq file:   %s", args.fastq)
+        logging.info("UMI threshold: %s", args.threshold)
+        logging.info("save path:    %s", args.save_path)
+        from tools.vdj_primers import group_panel
+        return group_panel(args)
     original_fastq = args.fastq
 
     # Resolve cutadapt path (possibly version 2.7); exit if not found.
@@ -1246,7 +723,7 @@ def main():
 
     sniffles_bin = None
     if (
-        getattr(args, "align_mode", None) in ("map-ont", "map-pb")
+        getattr(args, "align_mode", None) in ("map-ont", "map-pb", "lr:hq")
         and not _is_group_only(args)
     ):
         try:
@@ -1276,7 +753,7 @@ def main():
     if args.pe_fastq is not None:
         logging.info("read2 file:    %s", args.pe_fastq)
     logging.info("refer file:     %s", args.refer)
-    logging.info("error rate:     %s", args.error)
+    logging.info("requested adapter error rate: %s", args.error)
     logging.info("align mode:     %s", args.align_mode)
     logging.info("thread:         %s", args.thread)
     logging.info("UMI threshold:  %s", args.threshold)
@@ -1301,7 +778,7 @@ def main():
     # ====== Step0: read length filter (optional) ======
     if args.minlength != 0 or args.maxlength != 0:
         if args.pe_fastq is not None:
-            logging.info("ERROR! Pair-end fastq file provided: %s", args.refer)
+            logging.info("ERROR! Pair-end fastq file provided: %s", args.pe_fastq)
             logging.info("ERROR! NO NEED for read length filter for short reads!")
             logging.info("ERROR! Please run without --minlength and --maxlength")
             sys.exit(1)
@@ -1358,37 +835,18 @@ def main():
                 args.pe_fastq = mapped_fastq_pe
 
     # ====== Step2: UMI extraction ======
+    from tools.umi_error import match_tolerance
+    from tools.umi_grouping import group
+    calibration = match_tolerance(args)
+    args.error = str(calibration['tolerance'])
+    logging.info("error rate:     %s", args.error)
     logging.info("%s    Start extracting UMIs from reads ..."
                  % datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     analyze_umi(args)
 
-    combine_pe_umi(args)
-    logging.info("\n%s    Extract UMIs from reads finished"
-                 % datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-
-    # ====== Step3: group read names by UMI ======
-    logging.info("%s    Start grouping reads by UMIs ..."
-                 % datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-    extract_name_lst(args)
-    logging.info("%s    Group reads by UMIs finished"
-                 % datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-
-    # ====== Step4: generate per-UMI FASTQ files ======
-    logging.info("%s    Start generating per-UMI FASTQ groups ..."
-                 % datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-
-    args.umi_adapter = args.umi_adapter.upper()
-    n_index = find_all_index(args.umi_adapter)
-    umi_n5 = args.umi_adapter[n_index[0]:n_index[-1] + 1]
-
-    lst2fastq(args, umi_n5)
-
-    logging.info(
-        "%s    Per-UMI FASTQ grouping finished "
-        "(FASTQ: grouped_reads/perfect_umi/*.fastq.gz; "
-        "unanalyzed LST: grouped_reads/perfect_umi_unanalyzed/*.lst)"
-        % datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    )
+    logging.info("Index UMI observations and dispatch templates after -T")
+    mask = args.umi_adapter[args.umi_adapter.index('N'):args.umi_adapter.rindex('N')+1]
+    group(args, mask, calibration, paths=extract_umi_reads(args))
 
     # ====== Step5: per-UMI variant calling + final aggregation ======
     if _is_group_only(args):
@@ -1403,9 +861,9 @@ def main():
 
         final_clean_up(args)
 
+        auto_summarize_after_main(args, original_fastq)
         logging.info("\n%s    ------------ Jobs done! ------------\n"
                      % datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-        auto_summarize_after_main(args, original_fastq)
 
 
 if __name__ == '__main__':

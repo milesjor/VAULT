@@ -19,8 +19,8 @@ Disable read-pair overlap detection.
 
 def finalize_snv_vcf(vcf_file, variant_id=None):
     """Fix bcftools INFO/MQ type and optionally set variant IDs."""
-    if not os.path.exists(vcf_file):
-        return
+    if not os.path.isfile(vcf_file):
+        raise FileNotFoundError(vcf_file)
 
     tmp_file = vcf_file + ".tmp"
 
@@ -46,8 +46,7 @@ def finalize_snv_vcf(vcf_file, variant_id=None):
 def run_logged_command(cmd, save):
     try:
         result = subprocess.run(
-            cmd,
-            shell=True,
+            ['bash', '-eo', 'pipefail', '-c', cmd],
             check=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -75,57 +74,63 @@ def run_logged_command(cmd, save):
 
 def snv_calling(save, thread, ax, refer, fastq, name):
     count_number = """awk 'BEGIN{n=0}{if($3>=3)n+=1}END{print n}' """
-    awk_identity = """awk 'BEGIN{a=0;b=0}{a+=$10/$11;b++}END{print a/b}' """
-    raw_vcf = "{save}/vcf/{name}.snv.raw.vcf".format(
-        save=save,
-        name=name,
-    )
-    final_vcf = "{save}/vcf/{name}.snv.vcf".format(
-        save=save,
-        name=name,
-    )
+    raw_vcf = os.path.join(save, "vcf", name + ".snv.raw.vcf")
+    final_vcf = os.path.join(save, "vcf", name + ".snv.vcf")
+
+    sam_q = shlex.quote(os.path.join(save, name + ".sv.sam"))
+    bam_q = shlex.quote(os.path.join(save, name + ".sv.sorted.bam"))
+    log_q = shlex.quote(os.path.join(save, name + "_alignment_summary.log"))
+    cov_q = shlex.quote(os.path.join(save, name + ".coverage.txt"))
+    cov3_q = shlex.quote(os.path.join(save, name + ".coverage.3plus.txt"))
+    raw_vcf_q = shlex.quote(raw_vcf)
+    final_vcf_q = shlex.quote(final_vcf)
+    refer_q = shlex.quote(refer)
+    ax_q = shlex.quote(str(ax))
+    name_q = shlex.quote(str(name))
+    if isinstance(fastq, (tuple, list)):
+        fastq_q = " ".join(shlex.quote(str(p)) for p in fastq)
+    elif os.path.exists(str(fastq)):
+        fastq_q = shlex.quote(str(fastq))
+    else:
+        fastq_q = " ".join(shlex.quote(p) for p in shlex.split(str(fastq)))
 
     align_cmd = """# alignment
-             minimap2 -t {thread} -a -x {ax} -Y --MD {refer} {fastq} > {save}/{name}.sv.sam 2>>{save}/{name}_alignment_summary.log
-             # ngmlr -t {thread} -i 0.8 -x ont -r {refer} -q {fastq} -o {save}/{name}.sv.sam 2>>{save}/{name}_alignment_summary.log
-             # minimap2 -t {thread} -a -x asm10 -Y --MD {refer} {fastq} > {save}/{name}.sv.sam 2>>{save}/{name}_alignment_summary.log
-             # alignment identity
-             # minimap2 -t {thread} -x asm10 -Y --MD {refer} {fastq} > {save}/{name}.sv.paf 2>>{save}/{name}_alignment_summary.log
-             # cat {save}/{name}.sv.paf | {awk_identity} > {save}/{name}.sv.align_identity.txt
-             
-             echo "====== Alignment summary ======" >> {save}/{name}_alignment_summary.log
-             grep -v "^@" {save}/{name}.sv.sam | cut -f 3 | sort | uniq -c | sort -n >> {save}/{name}_alignment_summary.log
-             echo "===============================" >> {save}/{name}_alignment_summary.log
-             samtools sort -@ {thread} {save}/{name}.sv.sam -o {save}/{name}.sv.sorted.bam >> {save}/{name}_alignment_summary.log
-             samtools index -@ {thread} {save}/{name}.sv.sorted.bam
-             """.format(save=save,
-                        thread=thread,
-                        ax=ax,
-                        refer=refer,
-                        fastq=fastq,
-                        name=name,
-                        awk_identity=awk_identity)
+             minimap2 -t {thread} -a -x {ax} -Y --MD {refer} {fastq} > {sam} 2>>{log}
+             echo "====== Alignment summary ======" >> {log}
+             awk '!/^@/' {sam} | cut -f 3 | sort | uniq -c | sort -n >> {log}
+             echo "===============================" >> {log}
+             samtools sort -@ {thread} {sam} -o {bam} >> {log}
+             samtools index -@ {thread} {bam}
+             """.format(thread=thread,
+                        ax=ax_q,
+                        refer=refer_q,
+                        fastq=fastq_q,
+                        sam=sam_q,
+                        bam=bam_q,
+                        log=log_q)
 
     call_cmd = """# SNV calling
-             bcftools mpileup --threads {thread} -Q 10 -Ou -A -f {refer} {save}/{name}.sv.sorted.bam 2>>{save}/{name}_alignment_summary.log | \
-             bcftools call --threads {thread} -Ov -mv 2>>{save}/{name}_alignment_summary.log > {raw_vcf}
-             """.format(save=save,
-                        thread=thread,
-                        refer=refer,
-                        name=name,
-                        raw_vcf=raw_vcf)
+             bcftools mpileup --threads {thread} -Q 10 -Ou -A -f {refer} {bam} 2>>{log} | \
+             bcftools call --threads {thread} -Ov -mv 2>>{log} > {raw_vcf}
+             """.format(thread=thread,
+                        refer=refer_q,
+                        bam=bam_q,
+                        log=log_q,
+                        raw_vcf=raw_vcf_q)
 
     norm_cmd = """# SNV normalization
-             bcftools norm --threads {thread} -Ov -f {refer} {raw_vcf} 2>>{save}/{name}_alignment_summary.log > {final_vcf}
-             samtools depth -d 0 {save}/{name}.sv.sorted.bam > {save}/{name}.coverage.txt
-             cat {save}/{name}.coverage.txt | {count_number} | xargs echo {name} > {save}/{name}.coverage.3plus.txt
-             rm -f {raw_vcf}
-             """.format(save=save,
-                        thread=thread,
-                        refer=refer,
-                        name=name,
-                        raw_vcf=raw_vcf,
-                        final_vcf=final_vcf,
+             bcftools norm --threads {thread} -Ov -f {refer} {raw_vcf} 2>>{log} > {final_vcf}
+             samtools depth -d 0 {bam} > {cov}
+             cat {cov} | {count_number} | xargs echo {name} > {cov3}
+             """.format(thread=thread,
+                        refer=refer_q,
+                        bam=bam_q,
+                        log=log_q,
+                        cov=cov_q,
+                        cov3=cov3_q,
+                        name=name_q,
+                        raw_vcf=raw_vcf_q,
+                        final_vcf=final_vcf_q,
                         count_number=count_number)
 
     for cmd in (align_cmd, call_cmd):
@@ -170,27 +175,7 @@ def sv_calling(
             f"-v {vcf} >> {log} 2>&1"
         )
 
-    cmd = """# SV calling
-             # ngmlr -t {thread} -r {refer} -q {fastq} -o {save}/{name}.sv.sam  {map_mode} 2>>{save}/{name}_alignment_summary.log
-             # echo "====== Alignment summary ======" >> {save}/{name}_alignment_summary.log
-             # grep -v "^@" {save}/{name}.sv.sam | cut -f 3 | sort | uniq -c | sort -n >> {save}/{name}_alignment_summary.log
-             # echo "===============================" >> {save}/{name}_alignment_summary.log
-             # samtools sort -@ {thread} {save}/{name}.sv.sam -o {save}/{name}.sv.sorted.bam
-             # samtools index -@ {thread} {save}/{name}.sv.sorted.bam
-             # sniffles -t 5 -s 4 -r 2000 -q 20 -d 500 -l 30 -m {save}/{name}.sv.sorted.bam -v {save}/vcf/{name}.sv.vcf         
-             # bcftools view -i '(SVTYPE = "DUP" || SVTYPE = "INS" || SVTYPE = "DEL") && ABS(SVLEN) > 49' {save}/vcf/{name}.sv.vcf \
-             # > {save}/vcf/{name}.sv.flt.vcf
-             
-             {call_cmd}
-             """.format(save=save,
-                        thread=thread,
-                        refer=refer,
-                        fastq=fastq,
-                        name=name,
-                        map_mode=map_mode,
-                        call_cmd=call_cmd)
-
-    run_logged_command(cmd, save)
+    run_logged_command(call_cmd, save)
 
 
 if __name__ == '__main__':

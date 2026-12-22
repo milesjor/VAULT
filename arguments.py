@@ -1,4 +1,5 @@
 import argparse
+import math
 import os
 import sys
 from _version import vault_version
@@ -29,12 +30,19 @@ def positive_int(x):
 
 def percentage(x):
     value = float(x)
-    if value < 0 or value > 100:
+    if not 0 <= value <= 100:
         raise argparse.ArgumentTypeError("must be between 0 and 100")
     return value
 
 
-def get_argparse():
+def umi_ratio(x):
+    value = float(x)
+    if not math.isfinite(value) or value <= 1:
+        raise argparse.ArgumentTypeError("must be a finite ratio > 1")
+    return value
+
+
+def get_argparse(dispatch=True):
     parser = argparse.ArgumentParser(
         description='VAULT: analysis of UMI-labeled reads in IDMseq and iMiGseq.',
         epilog='See https://github.com/milesjor/VAULT for more details.'
@@ -53,6 +61,8 @@ def get_argparse():
     # main VAULT required options
     # ======================
     req = parser.add_argument_group(title='Required options')
+    req.add_argument('--primer_panel', dest='group_panel', type=validate_file,
+                     help='single-end --only_group_reads: use panel J primers instead of -u')
     req.add_argument('-u', '--umi_adapter', type=str,
                      help='UMI adapter sequence; NNNATGCNNN-like region is automatically treated as UMI')
     req.add_argument('-s', '--save_path', type=str,
@@ -66,22 +76,26 @@ def get_argparse():
     # main VAULT optional options
     # ======================
     opt = parser.add_argument_group(title='Optional options')
-    opt.add_argument('-e', '--error', type=str, default='0.08',
-                     help='error tolerance rate in UMI analysis (depends on sequencing error rate) [0.08]')
-    opt.add_argument('-t', '--thread', type=int, default=5,
+    opt.add_argument('-e', '--error', default='auto',
+                     help='adapter error tolerance: auto (reference alignment; fallback 0.08) or [0,1)')
+    opt.add_argument('--umiCluster', dest='group_correction', action='store_true',
+                     help='rescue low-Q sub-threshold UMIs into unique exact groups before FASTQ dispatch [off]')
+    opt.add_argument('--umi_sub_rate', type=float,
+                     help='override substitution probability for grouping correction only [auto]')
+    opt.add_argument('-t', '--thread', type=positive_int, default=5,
                      help='number of parallel workers (Python/multiprocessing) [5]')
     opt.add_argument(
-        '-T', '--threshold', type=int, default=None,
+        '-T', '--threshold', type=positive_int, default=None,
         help='minimal read number per UMI group [5 for full analysis; '
              '2 with --only_group_reads]'
     )
     opt.add_argument('-b', '--bash_thread', type=int, default=1,
                      help='thread count for bash-based tools (minimap2, bcftools, sniffles, etc.) [1]')
     opt.add_argument('-F', '--allele_freq', type=float, default=0.67,
-                     help='allele frequency cutoff for SNV filtering in final aggregation [0.67]')
+                     help='minimum DP4 non-reference fraction per variant [0.67], not VAF')
     opt.add_argument('-f', '--sv_freq', type=float, default=0.5,
                      help='allele frequency cutoff for SV filtering in final aggregation [0.5]')
-    opt.add_argument('-p', '--pe_fastq', type=str,
+    opt.add_argument('-p', '--pe_fastq', type=validate_file,
                      help='read2.fastq for Illumina paired-end sequencing')
     opt.add_argument('-a', '--align_mode', type=str, default='map-ont',
                      choices=['lr:hq', 'sr', 'map-ont', 'map-pb'],
@@ -156,10 +170,10 @@ def get_argparse():
     perumi.add_argument('-b', '--bash_thread', type=int, default=1,
                         help='thread count for minimap2/bcftools/sniffles inside each worker [1]')
     perumi.add_argument('-a', '--align_mode', type=str, default='map-ont',
-                        choices=['sr', 'map-ont', 'map-pb'],
+                        choices=['lr:hq', 'sr', 'map-ont', 'map-pb'],
                         help='minimap2 -ax mode used for per-UMI variant calling [map-ont]')
     perumi.add_argument('-F', '--allele_freq', type=float, default=0.67,
-                        help='allele frequency cutoff for SNV filtering in final aggregation [0.67]')
+                        help='minimum DP4 non-reference fraction per variant [0.67], not VAF')
     perumi.add_argument('-f', '--sv_freq', type=float, default=0.5,
                         help='allele frequency cutoff for SV filtering in final aggregation [0.5]')
     perumi.add_argument('--group_filter', action='store_true',
@@ -179,15 +193,25 @@ def get_argparse():
     # ======================
     vdj = subparsers.add_parser(
         'vdj',
-        help='detect IGH VDJ clonotypes (MRD) using IgBLAST',
+        help='detect IGH V(D)J clonotypes (MRD) via UMI structure consensus and IgBLAST',
         description=(
-            'Detect IGH VDJ clonotypes from raw FASTQ or VAULT grouped reads. '
-            'Designed for MRD workflows with UMI-tagged JH primer. '
-            'Per-UMI clonotypes are called by majority vote over per-read IgBLAST AIRR results. '
-            'This subcommand requires -u/--umi_adapter (full primer with N-pattern).'
+            'Detect IGH V(D)J and incomplete J-anchored clonotypes from VAULT grouped reads '
+            '(or raw FASTQ in --mode raw). In per-UMI mode, reads within each UMI are '
+            'clustered by amplicon structure and sequence similarity, assembled into full-length '
+            'POA consensus (spoa), stripped of 5\'/3\' primers and UMI/tag sequences (supporting '
+            'IUPAC degenerate primer panels), annotated by IgBLAST, checked for within-UMI '
+            'consistency, and merged by (CDR3_nt, J_gene) with V-gene set compatibility.'
         )
     )
     vdj.set_defaults(func=vdj_mrd.vdj_main)
+    vdj.add_argument('--legacy_perumi', action='store_true', help='use the original read-voting workflow')
+    vdj.add_argument('--grouped_fastq', type=validate_file, help='reuse a VAULT query.raw.fastq.gz with contiguous group|read records')
+    locus = vdj.add_mutually_exclusive_group()
+    locus.add_argument('--j_locus', type=validate_file, help='Oriented genomic J FASTA (human perumi default: bundled hg38 IGHJ)')
+    locus.add_argument('--no_j_locus', action='store_true', help='Disable genomic J screening; anchor-only structures remain diagnostic')
+    vdj.add_argument('--poa_depth', type=positive_int, default=40, help='max reads per UMI structure for SPOA')
+    vdj.add_argument('--structure_length_pct', type=percentage, default=7)
+    vdj.add_argument('--structure_edit_pct', type=percentage, default=13)
 
     # ---- basic IO / mode ----
     vdj.add_argument('-s', '--save_path', type=str, required=True,
@@ -202,33 +226,36 @@ def get_argparse():
     vdj.add_argument('--grouped_dir', type=str, default=None,
                      help='override grouped FASTQ directory [default: <save_path>/grouped_reads/perfect_umi]')
 
-    # ---- REQUIRED: UMI primer (full sequence with N-pattern) ----
+    # ---- UMI primer & multiplex primer panel (IUPAC supported) ----
     vdj.add_argument(
-        '-u', '--umi_adapter', type=str, required=True,
+        '-u', '--umi_adapter', type=str, default=None,
         help=(
-            'Full UMI primer sequence used in VAULT -u, e.g. '
-            'CATCTTACGATTACGCCAACCACTGNNNNNTGNNNNNCTTACCTGAGGAGACGGTGACC . '
-            'vdj_mrd will derive 5\' adapter and 3\' (revcomp) adapter from this.'
+            'Full UMI primer sequence used in VAULT -u (e.g. '
+            'CATCTTACGATTACGCCAACCACTGNNNNNTGNNNNNCTTACCTGAGGAGACGGTGACC). '
+            'Optional when --primer_panel includes J primer full5to3 with N-mask.'
+        )
+    )
+    vdj.add_argument(
+        '--primer_panel', type=validate_file, default=None,
+        help=(
+            'TSV file defining multiplex V (FR1/FR2/FR3), J (JH), and universal (F5) primers; '
+            'supports IUPAC degenerate bases (R, Y, S, W, K, M, B, D, H, V, N). '
+            '[default: built-in tools/igh_primers_default.tsv]'
         )
     )
 
-    # ---- optional adapter overrides (now implemented in vdj_mrd.py) ----
+    # ---- optional adapter/cutadapt overrides (kept for --mode raw compatibility) ----
     vdj.add_argument('--adapter_5', type=str, default=None,
-                     help='Override 5\' adapter used for trimming (default: derived from -u)')
+                     help='Override 5\' adapter used for raw-mode cutadapt trimming (default: derived from -u)')
     vdj.add_argument('--adapter_3', type=str, default=None,
-                     help='Override 3\' adapter used for trimming (default: revcomp-derived from -u)')
-    # vdj.add_argument('--umi_len', type=int, default=None,
-    #                  help='Deprecated!! Override UMI length (for logging/sanity; trimming uses full primer so not required)')
-
-    # ---- cutadapt options ----
+                     help='Override 3\' adapter used for raw-mode cutadapt trimming (default: revcomp-derived from -u)')
     vdj.add_argument('--cutadapt_path', type=str,
-                     help='path to a specific cutadapt executable/script; '
-                          'if not provided, VAULT will try $VAULT_CUTADAPT27, then cutadapt in PATH')
+                     help='path to cutadapt executable (only used in --mode raw)')
     vdj.add_argument('--cutadapt_error_rate', type=float, default=0.10,
-                     help='cutadapt -e error rate for primer trimming [0.10]')
+                     help='cutadapt -e error rate in --mode raw [0.10]')
     vdj.add_argument('--cutadapt_revcomp', dest='cutadapt_revcomp',
                      action='store_true', default=True,
-                     help='also consider reverse-complement orientation when trimming (ONT recommended) [enabled]')
+                     help='consider reverse-complement orientation in --mode raw [enabled]')
     vdj.add_argument('--no_cutadapt_revcomp', dest='cutadapt_revcomp',
                      action='store_false', help=argparse.SUPPRESS)
 
@@ -245,70 +272,94 @@ def get_argparse():
                      help='IgBLAST auxiliary data file (e.g. human_gl.aux)')
     vdj.add_argument('--organism', type=str, default='human',
                      help='IgBLAST organism [human]')
-    vdj.add_argument('--threads', type=int, default=8,
-                     help='IgBLAST threads [-num_threads] [8]')
+    vdj.add_argument('--threads', type=positive_int, default=8,
+                     help='worker / IgBLAST threads [8]')
+
+    # ---- QC, UMI clustering, and V-less clonotype switches ----
+    vdj.add_argument(
+        '--umiCluster', dest='umi_cluster', action='store_true', default=False,
+        help='enable within-clone directional UMI error-correction clustering '
+             '(one substitution from a parent UMI; default: off)'
+    )
+    vdj.add_argument(
+        '--umi_cluster_ratio', '--umiClusterRatio', type=umi_ratio, default=None,
+        help='minimum major/minor UMI depth ratio (>1; default 3), requires --umiCluster'
+    )
+    vdj.add_argument(
+        '--stricQC', '--strictQC', dest='strict_qc', action='store_true', default=False,
+        help='enable strict de novo UMI QC (require intact F5 tag and >=2 raw reads '
+             'with exact CDR3nt/junction match in the winning structure) [default: off]'
+    )
+    vdj.add_argument(
+        '--min_vless_freq', type=percentage, default=0.05,
+        help='minimum UMI proportion (0~1 fraction, where 1 = 100%%, or >1..100 percent; '
+             'e.g. 0.05 or 5 for 5%%) to report a V-less (CDR3 or junction, V_gene=NONE) '
+             'clonotype as a normal result [0.05 (5%%)]'
+    )
 
     # ---- per-group calling filters / knobs ----
     vdj.add_argument('--require_productive', action='store_true', default=False,
-                     help='If set, clonotype calling and consensus extraction start from productive rearrangements '
-                          'only (stop_codon=F, vj_in_frame=T, productive=T). Default: [False]')
-    vdj.add_argument('--min_reads_per_umi', type=int, default=1,
-                     help='skip UMI groups with reads < this threshold [1]')
-    vdj.add_argument('--min_support', type=int, default=1,
-                     help='minimum supporting reads for a clonotype within a UMI group [1]')
-    vdj.add_argument('--top_k', type=int, default=50,
-                     help='report top K clonotypes [50]')
+                     help='restrict calling to productive rearrangements only '
+                          '(stop_codon=F, vj_in_frame=T, productive=T) [False]')
+    vdj.add_argument('--min_reads_per_umi', type=positive_int, default=2,
+                     help='skip UMI groups with raw reads < this threshold [2]')
+    vdj.add_argument('--min_support', type=positive_int, default=2,
+                     help='minimum reads required to form an intra-UMI structure consensus [2]')
+    vdj.add_argument('--top_k', type=positive_int, default=50,
+                     help='report top K clonotypes in clonotype.summary.tsv [50]')
     vdj.add_argument('--max_reads_per_group', type=int, default=0,
-                     help='cap reads per UMI group when building merged query FASTQ [0: no cap]')
+                     help='cap raw reads loaded per UMI group [0: no cap]')
 
     # ---- identity thresholds ----
-    vdj.add_argument('--min_v_identity', type=float, default=0.0,
+    vdj.add_argument('--min_v_identity', type=percentage, default=0.0,
                      help='minimum V alignment identity; accept 0~1 (fraction) or 0~100 (percent). 0 disables [0]')
-    vdj.add_argument('--min_j_identity', type=float, default=0.0,
+    vdj.add_argument('--min_j_identity', type=percentage, default=0.0,
                      help='minimum J alignment identity; accept 0~1 (fraction) or 0~100 (percent). 0 disables [0]')
 
     # ---- clonotype key controls ----
     vdj.add_argument('--include_d', action='store_true',
-                     help='include D gene in clonotype key (default: V+J+CDR3)')
+                     help='also require D-gene compatibility when merging clonotypes [False]')
     vdj.add_argument('--use_allele', action='store_true',
                      help='use allele-level calls (e.g. IGHV1-69*13) instead of gene-level (IGHV1-69)')
-    vdj.add_argument('--cdr3_mode', type=str, default='aa',
-                     choices=['aa', 'nt'],
-                     help='use CDR3 amino-acid (aa) or nucleotide (nt) as clonotype tag [aa]')
+    vdj.add_argument('--cdr3_mode', type=str, default='nt',
+                     choices=['nt', 'aa'],
+                     help='clonotype CDR3 tag mode (per-UMI pipeline merges by CDR3nt + J) [nt]')
 
     # ---- consensus calling pipeline controls ----
     vdj.add_argument('--do_consensus', action='store_true',
-                     help='build consensus for selected clonotypes (amplicon + VDJ-only) (default by racon; optionally medaka)')
+                     help='build per-structure clonal consensus sequences; polishing flags are legacy only')
     vdj.add_argument(
         '--consensus_top_k',
         type=positive_int,
         default=None,
-        help='limit consensus to the top K clonotypes by UMI count; '
-             'if neither consensus selector is provided, K defaults to 3'
+        help='limit clonal consensus to top K clonotypes by UMI count [default: 3 when neither K nor P is set]'
     )
     vdj.add_argument(
         '--consensus_top_p',
         type=percentage,
         default=None,
-        help='call consensus only for clonotypes with UMI fraction greater '
-             'than P percent; if neither consensus selector is provided, '
-             'P defaults to 10'
+        help='build clonal consensus only for clonotypes with UMI percent > P '
+             '(per-UMI: denominator includes shared unresolved groups) '
+             '[default: 10 when neither K nor P is set]'
     )
     vdj.add_argument('--racon_rounds', type=int, default=2,
-                     help='number of racon polishing rounds [2]')
-    vdj.add_argument('--consensus_threads', type=int, default=8,
-                     help='threads for minimap2/racon/medaka in consensus stage [8]')
+                     help='legacy only: racon polishing rounds [2]')
+    vdj.add_argument('--consensus_threads', type=positive_int, default=8,
+                     help='legacy only: consensus threads [8]')
     vdj.add_argument('--consensus_fallback_min_reads', type=int, default=10,
-                     help='When --do_consensus and --require_productive are set: '
-                          'if a top clonotype has < N reads; will ignore --require_productive Default: [10]')
+                     help=argparse.SUPPRESS)
+    vdj.add_argument('--consensus_length_bin', type=positive_int, default=50,
+                     help='legacy only: major read length bin width [50]')
+    vdj.add_argument('--consensus_length_min_reads', type=positive_int, default=3,
+                     help='legacy only: minimum reads in major length bin [3]')
+    vdj.add_argument('--no_consensus_length_filter', action='store_true',
+                     help='legacy only: disable major length filter')
     vdj.add_argument('--enable_medaka', action='store_true',
-                     help='run medaka polishing after racon (recommended for ONT)')
+                     help='legacy only: run optional medaka polishing on clonal consensus')
     vdj.add_argument('--medaka_model', type=str, default='auto',
-                     help='medaka model name; "auto" lets vdj_mrd choose/skip model-specific handling [auto]')
-
-    # NEW: allow specifying medaka_consensus path
+                     help='legacy only: medaka model name; "auto" lets medaka use its default model [auto]')
     vdj.add_argument('--medaka_consensus', type=str, default=None,
-                     help='path to medaka_consensus executable; if not provided, use medaka_consensus in PATH')
+                     help='legacy only: path to medaka_consensus executable; if not provided, use medaka_consensus in PATH')
 
     # ======================
     # subcommands: summarize
@@ -434,15 +485,17 @@ def get_argparse():
     group_filter.set_defaults(func=umi_group_filter.filter_main)
     group_filter.add_argument('-s', '--save_path', type=str, required=True,
                               help='path/to/per_umi_process (folder generated by VAULT)')
+    group_filter.add_argument('-r', '--refer', type=validate_file, help='accepted for compatibility; filtering uses VCF DP4')
+    group_filter.add_argument('-f', '--sv_freq', type=float, default=None, help='SV support fraction [previous or 0.5]')
     group_filter.add_argument('-F', '--allele_freq', type=float, default=0.67,
-                              help='allele frequency cutoff for SNV filtering [0.67]')
+                              help='minimum DP4 non-reference fraction per variant [0.67], not VAF')
 
     vaf = subparsers.add_parser(
         'vaf',
         help='calculate variant allele frequency (VAF) based on UMI group counts',
         description=(
             'Calculate VAF for individual SNVs: '
-            'VAF = (UMI group count with the SNV) / (UMI groups covering the SNV position).'
+            'VAF = (passed groups with this ALT) / (passed groups covering this position at depth >=3).'
         )
     )
     vaf.set_defaults(func=vaf_calculator.get_vaf)
@@ -455,6 +508,25 @@ def get_argparse():
     # parse & dispatch
     # ======================
     args = parser.parse_args()
+    if args.subcommands_name in (None, 'perumi', 'filter'):
+        if not 0 < args.allele_freq <= 1 or (args.sv_freq is not None and not 0 <= args.sv_freq <= 1):
+            parser.error('require 0 < -F <= 1 and 0 <= -f <= 1')
+    if args.subcommands_name and (args.group_correction or args.umi_sub_rate is not None):
+        parser.error('grouping options belong to the main command; for VDJ use vault vdj --umiCluster')
+
+    if args.subcommands_name == 'vdj':
+        if args.group_panel:
+            parser.error('put --primer_panel after the vdj subcommand')
+        if args.umi_cluster_ratio is not None and not args.umi_cluster:
+            parser.error('--umi_cluster_ratio requires --umiCluster')
+        if args.umi_cluster_ratio is None:
+            args.umi_cluster_ratio = 3.0
+        if args.max_reads_per_group < 0:
+            parser.error('--max_reads_per_group must be nonnegative')
+        if not 0 <= args.cutadapt_error_rate < 1:
+            parser.error('--cutadapt_error_rate must be in [0,1)')
+        if args.umi_cluster and args.max_reads_per_group:
+            parser.error('--umiCluster requires uncapped UMI depth; omit --max_reads_per_group')
 
     if getattr(args, "only_group_fastq", False):
         args.only_group_reads = True
@@ -465,6 +537,8 @@ def get_argparse():
 
     if args.subcommands_name in ["summarize", "consensus", "position", "circos",
                                  "filter", "vaf", "perumi", "vdj"]:
+        if not dispatch:
+            return args
         args.func(args)
         sys.exit(0)
     else:
@@ -473,9 +547,22 @@ def get_argparse():
             args.align_mode = 'sr'
 
         require_refer = not bool(getattr(args, "only_group_reads", False))
+        if args.minlength < 0 or args.maxlength < 0 or (args.maxlength and args.maxlength < args.minlength):
+            parser.error('invalid read length range')
+        try:
+            if args.error != 'auto' and not 0 <= float(args.error) < 1:
+                raise ValueError
+        except ValueError:
+            parser.error('UMI error rate must be auto or in [0,1)')
+        if args.umi_sub_rate is not None and (not args.group_correction or not 0 <= args.umi_sub_rate < 1):
+            parser.error('--umi_sub_rate needs --umiCluster and a value in [0,1)')
+        if args.unmapped_reads and not args.refer:
+            parser.error('--unmapped_reads needs -r/--refer')
 
         missing = []
-        if args.umi_adapter is None:
+        if args.group_panel and (args.umi_adapter or require_refer or args.pe_fastq or args.unmapped_reads):
+            parser.error('--primer_panel grouping needs single-end --only_group_reads without -u or mapping')
+        if args.umi_adapter is None and not args.group_panel:
             missing.append("-u/--umi_adapter")
         if args.save_path is None:
             missing.append("-s/--save_path")

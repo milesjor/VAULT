@@ -2,7 +2,8 @@
 """
 VDJ detection for MRD (Minimal Residual Disease) using IgBLAST, with optional ONT-style consensus.
 
-Perumi mode workflow (recommended for VAULT):
+Default perumi dispatches to vdj_v2 for structure consensus before annotation.
+Legacy perumi workflow (--legacy_perumi):
 1) Collect per-UMI grouped FASTQ reads (grouped_reads/perfect_umi/*.fastq[.gz]).
 2) Trim the full UMI primer/adaptor sequence using cutadapt:
    - front (5'):  -g ^<ADAPTER_5>
@@ -80,7 +81,7 @@ except Exception:  # pragma: no cover
 # ---------------------------
 
 def revcomp(seq: str) -> str:
-    comp = str.maketrans("ACGTNacgtn", "TGCANtgcan")
+    comp = str.maketrans("ACGTNRYMKSWBDHVacgtnrymkswbdhv", "TGCANYRKMSWVHDBtgcanyrkmswvhdb")
     return seq.translate(comp)[::-1]
 
 
@@ -100,11 +101,13 @@ def iter_fastq_records(path: str) -> Iterator[Tuple[str, str, str]]:
             h = f.readline()
             if not h:
                 break
-            seq = f.readline().strip()
-            _ = f.readline()
-            qual = f.readline().strip()
-            if not qual:
-                break
+            seq = f.readline().rstrip("\r\n")
+            separator = f.readline()
+            qual = f.readline().rstrip("\r\n")
+            if (not re.match(r'^@\S', h) or not separator.startswith('+')
+                    or len(seq) != len(qual) or not re.fullmatch('[!-~]+',qual)
+                    or not re.fullmatch('[ACGTNRYMKSWBDHVacgtnrymkswbdhv]+',seq)):
+                raise ValueError(f"Invalid FASTQ record in {path}: {h[:80]!r}")
             rid = h.strip()[1:].split()[0]
             yield rid, seq, qual
 
@@ -724,6 +727,102 @@ def run_cutadapt_full_primer(
 # Consensus utilities
 # ---------------------------
 
+@dataclass
+class LengthFilterResult:
+    input_fastq: str
+    output_fastq: str
+    input_reads: int
+    output_reads: int
+    bin_start: int
+    bin_end: int
+    used_filter: bool
+    reason: str
+
+    def compact(self) -> str:
+        if self.input_reads == 0:
+            return "input_reads=0"
+        return (
+            f"used_filter={int(self.used_filter)};"
+            f"input_reads={self.input_reads};"
+            f"output_reads={self.output_reads};"
+            f"mode_bin={self.bin_start}-{self.bin_end};"
+            f"reason={self.reason}"
+        )
+
+
+def select_major_length_population(
+    reads_fastq_gz: str,
+    filtered_fastq_gz: str,
+    bin_width: int,
+    min_reads: int,
+    label: str,
+    logger: Logger,
+) -> LengthFilterResult:
+    """
+    Keep the dominant read-length population before consensus.
+
+    The original reads.fastq.gz is left untouched.  A new
+    reads.<label>.major_length.fastq.gz is written when the dominant length bin
+    has enough reads; otherwise consensus falls back to the original input.
+    """
+    lengths = []
+    bins = Counter()
+    for _rid, seq, _qual in iter_fastq_records(reads_fastq_gz):
+        length = len(seq)
+        lengths.append(length)
+        start = (length // bin_width) * bin_width
+        bins[start] += 1
+
+    if not lengths:
+        return LengthFilterResult(
+            input_fastq=reads_fastq_gz,
+            output_fastq=reads_fastq_gz,
+            input_reads=0,
+            output_reads=0,
+            bin_start=0,
+            bin_end=0,
+            used_filter=False,
+            reason="empty_input",
+        )
+
+    bin_start, bin_count = max(bins.items(), key=lambda item: (item[1], -item[0]))
+    bin_end = bin_start + bin_width - 1
+    if bin_count < min_reads:
+        result = LengthFilterResult(
+            input_fastq=reads_fastq_gz,
+            output_fastq=reads_fastq_gz,
+            input_reads=len(lengths),
+            output_reads=len(lengths),
+            bin_start=bin_start,
+            bin_end=bin_end,
+            used_filter=False,
+            reason=f"mode_bin_reads_{bin_count}_lt_min_reads_{min_reads}",
+        )
+        logger.warn(f"[consensus length filter] {label}: {result.compact()} => use original reads")
+        return result
+
+    os.makedirs(os.path.dirname(filtered_fastq_gz), exist_ok=True)
+    kept = 0
+    with gzip.open(filtered_fastq_gz, "wt") as out:
+        for rid, seq, qual in iter_fastq_records(reads_fastq_gz):
+            if bin_start <= len(seq) <= bin_end:
+                out.write(f"@{rid}\n{seq}\n+\n{qual}\n")
+                kept += 1
+
+    result = LengthFilterResult(
+        input_fastq=reads_fastq_gz,
+        output_fastq=filtered_fastq_gz,
+        input_reads=len(lengths),
+        output_reads=kept,
+        bin_start=bin_start,
+        bin_end=bin_end,
+        used_filter=True,
+        reason="major_length_bin",
+    )
+    logger.info(f"[consensus length filter] {label}: {result.compact()} => {filtered_fastq_gz}")
+    return result
+
+
 def build_longest_read_draft(reads_fastq_gz: str, draft_fa: str) -> int:
     longest = ""
     longest_id = ""
@@ -831,9 +930,37 @@ def _run_consensus_pair(
     medaka_enabled: bool,
     medaka_exe: Optional[str],
     medaka_model: str,
-) -> str:
+    length_filter_enabled: bool,
+    length_filter_bin: int,
+    length_filter_min_reads: int,
+) -> Tuple[str, LengthFilterResult]:
+    if length_filter_enabled:
+        filtered_fq = os.path.join(outdir, f"reads.{label}.major_length.fastq.gz")
+        length_filter = select_major_length_population(
+            reads_fastq_gz=reads_fq,
+            filtered_fastq_gz=filtered_fq,
+            bin_width=length_filter_bin,
+            min_reads=length_filter_min_reads,
+            label=label,
+            logger=logger,
+        )
+        consensus_reads_fq = length_filter.output_fastq
+    else:
+        read_n = sum(1 for _ in iter_fastq_records(reads_fq))
+        length_filter = LengthFilterResult(
+            input_fastq=reads_fq,
+            output_fastq=reads_fq,
+            input_reads=read_n,
+            output_reads=read_n,
+            bin_start=0,
+            bin_end=0,
+            used_filter=False,
+            reason="disabled",
+        )
+        consensus_reads_fq = reads_fq
+
     racon_out = consensus_minimap2_racon(
-        reads_fastq_gz=reads_fq,
+        reads_fastq_gz=consensus_reads_fq,
         out_dir=os.path.join(outdir, f"racon.{label}"),
         threads=threads,
         racon_rounds=racon_rounds,
@@ -845,7 +972,7 @@ def _run_consensus_pair(
     if medaka_enabled:
         assert medaka_exe is not None
         final = consensus_medaka(
-            reads_fastq_gz=reads_fq,
+            reads_fastq_gz=consensus_reads_fq,
             draft_fa=racon_out,
             out_dir=os.path.join(outdir, f"medaka.{label}"),
             threads=threads,
@@ -855,7 +982,7 @@ def _run_consensus_pair(
         )
     out_fa = os.path.join(outdir, f"{label}.consensus.fa")
     shutil.copyfile(final, out_fa)
-    return out_fa
+    return out_fa, length_filter
 
 
 def minimap2_best_strand(target_fa: str, query_fa: str, minimap2_exe: str) -> Optional[str]:
@@ -920,6 +1047,8 @@ def _setup_outdir_and_logger(args) -> Tuple[str, Logger]:
     if getattr(args, "out_dir", None) is None:
         args.out_dir = os.path.join(args.save_path, "vdj")
     os.makedirs(args.out_dir, exist_ok=True)
+    if os.listdir(args.out_dir):
+        raise ValueError("Use an empty VDJ output directory (-o): " + str(args.out_dir))
     logger = Logger(os.path.join(args.out_dir, "vdj.log"))
     return args.out_dir, logger
 
@@ -964,7 +1093,7 @@ def _determine_mode(args, logger: Logger) -> str:
     mode = args.mode
     if mode == "auto":
         default_group_dir = os.path.join(args.save_path, "grouped_reads", "perfect_umi")
-        mode = "perumi" if os.path.isdir(default_group_dir) else "raw"
+        mode = "perumi" if args.grouped_fastq or args.grouped_dir or os.path.isdir(default_group_dir) else "raw"
     if mode not in ("raw", "perumi"):
         raise ValueError(f"Invalid mode: {mode}")
     logger.info(f"Mode: {mode}")
@@ -997,28 +1126,33 @@ def _build_query_raw_fastq(
             for fn in sorted(os.listdir(group_dir)):
                 if not (fn.endswith(".fastq") or fn.endswith(".fastq.gz") or fn.endswith(".fq") or fn.endswith(".fq.gz")):
                     continue
-                if fn.endswith(".read2.fastq.gz") or fn.endswith(".read2.fastq"):
-                    continue
-
                 group_id = fn
                 for suffix in (".fastq.gz", ".fastq", ".fq.gz", ".fq"):
                     if group_id.endswith(suffix):
                         group_id = group_id[: -len(suffix)]
                         break
 
+                if group_id.endswith(".read2"):
+                    continue
+                if (not group_id or re.search(r'[\s|]', group_id)
+                        or group_id in group_read_counts_raw):
+                    raise ValueError(f"Invalid or duplicate UMI group filename: {fn}")
                 fq_path = os.path.join(group_dir, fn)
                 read_n = 0
+                seen_ids = set()
                 for i, (_rid0, seq, qual) in enumerate(iter_fastq_records(fq_path), start=1):
                     if args.max_reads_per_group > 0 and i > args.max_reads_per_group:
                         break
+                    if _rid0 in seen_ids:
+                        raise ValueError(f"Duplicate read ID in {fn}: {_rid0}")
+                    seen_ids.add(_rid0)
                     seq_id = f"{group_id}|r{i:06d}"
                     total_reads_written += 1
                     read_n += 1
                     yield seq_id, seq, qual
 
                 if read_n == 0:
-                    prefix_n = parse_group_read_count_from_name(group_id)
-                    read_n = prefix_n or 0
+                    raise ValueError(f"Empty group FASTQ: {fn}")
                 group_read_counts_raw[group_id] = read_n
 
     total_reads_written = write_fastq_gz(query_raw_fq, raw_records())
@@ -1471,6 +1605,9 @@ def _run_consensus_pipeline(
     racon_rounds = int(getattr(args, "racon_rounds", 2))
     medaka_model = str(getattr(args, "medaka_model", "auto")).strip()
     consensus_fallback_min_reads = int(getattr(args, "consensus_fallback_min_reads", 10))
+    length_filter_enabled = not bool(getattr(args, "no_consensus_length_filter", False))
+    length_filter_bin = int(getattr(args, "consensus_length_bin", 50))
+    length_filter_min_reads = int(getattr(args, "consensus_length_min_reads", 10))
 
     top_keys = [key for _umi, _reads, key in selected_items]
 
@@ -1654,11 +1791,13 @@ def _run_consensus_pipeline(
         amp_cons = ""
         vdj_cons = ""
         vdj_from_amp_cons = ""
+        amp_length_filter = LengthFilterResult(amp_fq, amp_fq, amp_n, amp_n, 0, 0, False, "not_run")
+        vdj_length_filter = LengthFilterResult(vdj_fq, vdj_fq, vdj_n, vdj_n, 0, 0, False, "not_run")
 
         logger.info(f"Consensus for clonotype: {cid} (policy={key_policy[k]})")
 
         if amp_n >= 1:
-            amp_cons = _run_consensus_pair(
+            amp_cons, amp_length_filter = _run_consensus_pair(
                 reads_fq=amp_fq,
                 outdir=outd,
                 label="amplicon",
@@ -1670,12 +1809,15 @@ def _run_consensus_pipeline(
                 medaka_enabled=medaka_enabled,
                 medaka_exe=medaka_exe,
                 medaka_model=medaka_model,
+                length_filter_enabled=length_filter_enabled,
+                length_filter_bin=length_filter_bin,
+                length_filter_min_reads=length_filter_min_reads,
             )
         else:
             logger.warn("  amplicon reads=0 => skip amplicon consensus")
 
         if vdj_n >= 1:
-            vdj_cons = _run_consensus_pair(
+            vdj_cons, vdj_length_filter = _run_consensus_pair(
                 reads_fq=vdj_fq,
                 outdir=outd,
                 label="vdj",
@@ -1687,6 +1829,9 @@ def _run_consensus_pipeline(
                 medaka_enabled=medaka_enabled,
                 medaka_exe=medaka_exe,
                 medaka_model=medaka_model,
+                length_filter_enabled=length_filter_enabled,
+                length_filter_bin=length_filter_bin,
+                length_filter_min_reads=length_filter_min_reads,
             )
         else:
             logger.warn("  vdj reads=0 => skip vdj consensus")
@@ -1831,6 +1976,12 @@ def _run_consensus_pipeline(
             str(strict_vdj.get(k, 0) if require_productive else 0),
             str(amp_n),
             str(vdj_n),
+            str(amp_length_filter.output_reads),
+            str(vdj_length_filter.output_reads),
+            amp_length_filter.output_fastq,
+            vdj_length_filter.output_fastq,
+            amp_length_filter.compact(),
+            vdj_length_filter.compact(),
             amp_cons or "",
             vdj_cons or "",
             vdj_from_amp_cons or "",
@@ -1890,6 +2041,12 @@ def _run_consensus_pipeline(
         "strict_vdj_reads",
         "amplicon_reads",
         "vdj_reads",
+        "amplicon_reads_for_consensus",
+        "vdj_reads_for_consensus",
+        "amplicon_reads_for_consensus_fastq",
+        "vdj_reads_for_consensus_fastq",
+        "amplicon_length_filter",
+        "vdj_length_filter",
         "amplicon_consensus_fasta",
         "vdj_consensus_fasta",
         "vdj_from_amplicon_consensus_fasta",
@@ -1908,12 +2065,23 @@ def _run_consensus_pipeline(
 # ---------------------------
 
 def vdj_main(args) -> None:
+    if args.mode == 'raw' and (args.grouped_dir or args.legacy_perumi):
+        raise ValueError('Raw mode is incompatible with --grouped_dir and --legacy_perumi')
+    if getattr(args, 'grouped_fastq', None) and (args.grouped_dir or args.mode == 'raw' or args.legacy_perumi):
+        raise ValueError('--grouped_fastq requires V2 perumi mode without --grouped_dir')
     out_dir, logger = _setup_outdir_and_logger(args)
     logger.info("----- vault vdj started -----")
 
+    mode = _determine_mode(args, logger)
+    if args.legacy_perumi and mode != 'perumi':
+        raise ValueError('--legacy_perumi requires grouped reads')
+    if mode == 'perumi' and not args.legacy_perumi:
+        from . import vdj_v2
+        return vdj_v2.run(args, logger)
+    if args.umi_cluster or args.strict_qc or args.primer_panel:
+        raise ValueError('Clustering, strict QC and primer panels require V2 perumi mode')
     _umi_adapter, adapter_5, adapter_3 = _resolve_adapter_params(args, logger)
     igblastn_exe, cutadapt_cmd = _resolve_tools_and_validate(args, logger)
-    mode = _determine_mode(args, logger)
 
     query_raw_fq, group_read_counts_raw, total_reads_written = _build_query_raw_fastq(args, mode, out_dir, logger)
 

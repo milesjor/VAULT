@@ -53,8 +53,8 @@ def point2bin(args):
         bin_depth = np.append(bin_depth, rest.mean())
 
     column4 = bin_depth.astype(int)
-    column2 = np.arange(1, length, bin_size)
-    column3 = np.arange(bin_size, length, bin_size)
+    column2 = np.arange(1, length + 1, bin_size)
+    column3 = np.arange(bin_size, length + 1, bin_size)
     column1 = np.chararray(len(column4), itemsize=3)
     column1[:] = 'mt1'
 
